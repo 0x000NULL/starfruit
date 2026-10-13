@@ -4,10 +4,10 @@
 //! Every ROM with a verdict must show PASS and no FAIL, except the documented exclusions below
 //! (each with its cause in docs/COMPAT.md); an excluded ROM that starts passing fails this test,
 //! so the list stays honest. ROMs that only display values (FPUCompare, COP1FullMode) are
-//! goldens, pinned in tests/golden.toml once their contact sheet has been reviewed.
+//! goldens: their frame hash must match tests/golden.toml `[krom]` (reviewed).
 
 use starfruit_test::krom::{Reader, Verdict};
-use starfruit_test::{open, tests_dir};
+use starfruit_test::{frame_hash, open, repo_root, tests_dir};
 use std::path::{Path, PathBuf};
 
 /// ROMs expected to FAIL, with the reason (docs/COMPAT.md "krom CPUTest").
@@ -39,7 +39,7 @@ const EVERDRIVE_STATUS: &[(&str, usize)] = &[
     ("ExceptionUnalignedDelay", 5),
 ];
 
-/// ROMs without a PASS/FAIL verdict: checked as goldens (pending review).
+/// ROMs without a PASS/FAIL verdict: checked as goldens.
 fn is_display_only(name: &str) -> bool {
     name.starts_with("FPUCompare-") || name == "COP1FullMode"
 }
@@ -55,14 +55,31 @@ fn roms(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Runs `path` for `frames` fields and reads its verdict.
-fn verdict(reader: &Reader, path: &Path, frames: u32) -> Verdict {
+/// Runs `path` for `frames` fields; its verdict and frame hash.
+fn verdict(reader: &Reader, path: &Path, frames: u32) -> (Verdict, u64) {
     let cart = open(path).unwrap();
     let mut n64 = starfruit_core::N64::new(cart, true);
     for _ in 0..frames {
         n64.run_frame();
     }
-    reader.verdict(&n64.frame())
+    let frame = n64.frame();
+    (reader.verdict(&frame), frame_hash(&frame))
+}
+
+/// tests/golden.toml's `[section]`: `"name" = "hash"` lines.
+fn goldens(section: &str) -> Vec<(String, u64)> {
+    let text = std::fs::read_to_string(repo_root().join("tests/golden.toml")).unwrap();
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            inside = line == format!("[{section}]");
+        } else if inside && let Some((k, v)) = line.split_once('=') {
+            let hash = u64::from_str_radix(v.trim().trim_matches('"'), 16).unwrap();
+            out.push((k.trim().trim_matches('"').to_string(), hash));
+        }
+    }
+    out
 }
 
 #[test]
@@ -77,7 +94,7 @@ fn krom_cputest() {
 
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let chunks: Vec<&[PathBuf]> = list.chunks(list.len().div_ceil(threads)).collect();
-    let results: Vec<(String, Verdict)> = std::thread::scope(|s| {
+    let results: Vec<(String, (Verdict, u64))> = std::thread::scope(|s| {
         let handles: Vec<_> = chunks
             .iter()
             .map(|chunk| {
@@ -98,9 +115,17 @@ fn krom_cputest() {
         handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
 
+    let golden = goldens("krom");
     let mut problems = Vec::new();
     let mut passed = 0;
-    for (name, v) in &results {
+    for (name, (v, hash)) in &results {
+        if is_display_only(name) {
+            match golden.iter().find(|(n, _)| n == name) {
+                Some((_, want)) if want == hash => {}
+                Some((_, want)) => problems.push(format!("{name}: frame {hash:016x}, golden {want:016x}")),
+                None => problems.push(format!("{name}: no golden in tests/golden.toml")),
+            }
+        }
         if let Some(&(_, passes)) = EVERDRIVE_STATUS.iter().find(|(n, _)| n == name) {
             if *v != (Verdict::Fail { fails: 1, passes }) {
                 problems.push(format!("{name}: {v:?}, want the Status row's FAIL and {passes} PASS"));
@@ -116,8 +141,13 @@ fn krom_cputest() {
             (v, _, _) => problems.push(format!("{name}: {v:?}")),
         }
     }
+    for (name, _) in &golden {
+        if !results.iter().any(|(n, _)| n == name) {
+            problems.push(format!("{name}: golden without a ROM"));
+        }
+    }
     eprintln!(
-        "krom CPUTest: {passed} pass, {} EverDrive Status, {} excluded, {} display-only, of {}",
+        "krom CPUTest: {passed} pass, {} EverDrive Status, {} excluded, {} goldens, of {}",
         EVERDRIVE_STATUS.len(),
         EXCLUDED.len(),
         results.iter().filter(|(n, _)| is_display_only(n)).count(),

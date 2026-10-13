@@ -1,0 +1,22 @@
+# Pinned frame hashes (starfruit_test::frame_hash: xxh3-64 of width, height and RGBA), each after
+# its contact sheet was reviewed. Commercial-cart PNGs are never committed.
+
+# krom CPUTest display-only ROMs after 60 fields (approved 2026-10-13, M1).
+[krom]
+"FPUCompare-c.eq.s" = "4e8123cfaf2a9cea"
+"FPUCompare-c.f.s" = "483714a425925c84"
+"FPUCompare-c.le.s" = "824c5c1fe615d94d"
+"FPUCompare-c.lt.s" = "dcb4d5c7c088b01b"
+"FPUCompare-c.nge.s" = "369f71e7c88c6895"
+"FPUCompare-c.ngl.s" = "3da0e3f7492b0fc4"
+"FPUCompare-c.ngle.s" = "30acced8cb030155"
+"FPUCompare-c.ngt.s" = "9d73043801bc9503"
+"FPUCompare-c.ole.s" = "bd82969581d311a4"
+"FPUCompare-c.olt.s" = "860a4e9a207cae67"
+"FPUCompare-c.seq.s" = "94bc52c778ac75f7"
+"FPUCompare-c.sf.s" = "fc18aeb27d22aa9b"
+"FPUCompare-c.ueq.s" = "e054c300f1ad13ee"
+"FPUCompare-c.ule.s" = "4658b8dc539abe62"
+"FPUCompare-c.ult.s" = "5bfeeab3f08aa68f"
+"FPUCompare-c.un.s" = "4c81a7f119d030c3"
+"COP1FullMode" = "96aa9e5daa02dcac"
