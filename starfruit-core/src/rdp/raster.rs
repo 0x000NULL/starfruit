@@ -392,7 +392,17 @@ impl Rdp {
             if first > last {
                 continue;
             }
+            // Pixels every subscanline covers whole: 16 samples, 8 for AA, without the loop.
+            let (full_lo, full_hi) = if lo.iter().all(|&l| l != i64::MAX) {
+                ((lo.iter().max().unwrap() + 3) >> 2, ((hi.iter().min().unwrap() + 1) >> 2) - 1)
+            } else {
+                (1, 0)
+            };
             for x in first..=last {
+                if full_lo <= x && x <= full_hi {
+                    px(self, mem, x as i32, row, 16, 8);
+                    continue;
+                }
                 let (q0, q1) = (x * 4, x * 4 + 3);
                 let mut cvg16 = 0;
                 let mut cvg8 = 0;
@@ -477,60 +487,63 @@ impl Rdp {
         let prim = self.prim.map(i32::from);
         let env = self.env.map(i32::from);
         let noise = ((self.random() & 7) << 6 | 0x20) as i32;
+        // Each selector picks a three-channel input once; then the arithmetic runs over the
+        // channels (rather than matching every selector for every channel).
+        let rgb = |v: [i32; 4]| [v[0], v[1], v[2]];
+        let a = match sel[0] {
+            0 => rgb(comb),
+            1 => rgb(tex0),
+            2 => rgb(tex1),
+            3 => rgb(prim),
+            4 => rgb(shade),
+            5 => rgb(env),
+            6 => [256; 3],
+            7 => [noise; 3],
+            _ => [0; 3],
+        };
+        let b = match sel[1] {
+            0 => rgb(comb),
+            1 => rgb(tex0),
+            2 => rgb(tex1),
+            3 => rgb(prim),
+            4 => rgb(shade),
+            5 => rgb(env),
+            6 => self.key_center.map(i32::from),
+            7 => [self.k[4]; 3],
+            _ => [0; 3],
+        };
+        let m = match sel[2] {
+            0 => rgb(comb),
+            1 => rgb(tex0),
+            2 => rgb(tex1),
+            3 => rgb(prim),
+            4 => rgb(shade),
+            5 => rgb(env),
+            6 => self.key_scale.map(i32::from),
+            7 => [comb[3]; 3],
+            8 => [tex0[3]; 3],
+            9 => [tex1[3]; 3],
+            10 => [prim[3]; 3],
+            11 => [shade[3]; 3],
+            12 => [env[3]; 3],
+            13 => [lod_frac; 3],
+            14 => [self.prim_lod_frac as i32; 3],
+            15 => [self.k[5]; 3],
+            _ => [0; 3],
+        };
+        let d = match sel[3] {
+            0 => rgb(comb),
+            1 => rgb(tex0),
+            2 => rgb(tex1),
+            3 => rgb(prim),
+            4 => rgb(shade),
+            5 => rgb(env),
+            6 => [256; 3],
+            _ => [0; 3],
+        };
         let mut out = [0; 4];
         for c in 0..3 {
-            let a = match sel[0] {
-                0 => comb[c],
-                1 => tex0[c],
-                2 => tex1[c],
-                3 => prim[c],
-                4 => shade[c],
-                5 => env[c],
-                6 => 256,
-                7 => noise,
-                _ => 0,
-            };
-            let b = match sel[1] {
-                0 => comb[c],
-                1 => tex0[c],
-                2 => tex1[c],
-                3 => prim[c],
-                4 => shade[c],
-                5 => env[c],
-                6 => self.key_center[c] as i32,
-                7 => self.k[4],
-                _ => 0,
-            };
-            let m = match sel[2] {
-                0 => comb[c],
-                1 => tex0[c],
-                2 => tex1[c],
-                3 => prim[c],
-                4 => shade[c],
-                5 => env[c],
-                6 => self.key_scale[c] as i32,
-                7 => comb[3],
-                8 => tex0[3],
-                9 => tex1[3],
-                10 => prim[3],
-                11 => shade[3],
-                12 => env[3],
-                13 => lod_frac,
-                14 => self.prim_lod_frac as i32,
-                15 => self.k[5],
-                _ => 0,
-            };
-            let d = match sel[3] {
-                0 => comb[c],
-                1 => tex0[c],
-                2 => tex1[c],
-                3 => prim[c],
-                4 => shade[c],
-                5 => env[c],
-                6 => 256,
-                _ => 0,
-            };
-            out[c] = ((a - b) * m + (d << 8) + 0x80) >> 8;
+            out[c] = ((a[c] - b[c]) * m[c] + (d[c] << 8) + 0x80) >> 8;
         }
         let alpha = |s: u8| match s {
             0 => comb[3],

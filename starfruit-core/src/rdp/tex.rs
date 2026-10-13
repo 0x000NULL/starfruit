@@ -185,18 +185,21 @@ impl Rdp {
         let mut out = if !self.modes.bilerp {
             self.texel(tile, a.i0, b.i0)
         } else {
-            let t00 = self.texel(tile, a.i0, b.i0);
+            // Three texels: the triangle of the 2x2 the sample falls in (only those three count).
+            let (fs, ft) = (a.frac, b.frac);
             let t10 = self.texel(tile, a.i1, b.i0);
             let t01 = self.texel(tile, a.i0, b.i1);
-            let t11 = self.texel(tile, a.i1, b.i1);
-            let (fs, ft) = (a.frac, b.frac);
             let mut o = [0; 4];
-            for c in 0..4 {
-                o[c] = if fs + ft < 32 {
-                    t00[c] + (((t10[c] - t00[c]) * fs + (t01[c] - t00[c]) * ft + 16) >> 5)
-                } else {
-                    t11[c] + (((t01[c] - t11[c]) * (32 - fs) + (t10[c] - t11[c]) * (32 - ft) + 16) >> 5)
-                };
+            if fs + ft < 32 {
+                let t00 = self.texel(tile, a.i0, b.i0);
+                for c in 0..4 {
+                    o[c] = t00[c] + (((t10[c] - t00[c]) * fs + (t01[c] - t00[c]) * ft + 16) >> 5);
+                }
+            } else {
+                let t11 = self.texel(tile, a.i1, b.i1);
+                for c in 0..4 {
+                    o[c] = t11[c] + (((t01[c] - t11[c]) * (32 - fs) + (t10[c] - t11[c]) * (32 - ft) + 16) >> 5);
+                }
             }
             o
         };
