@@ -31,8 +31,10 @@ const BROADCAST: [[usize; 8]; 16] = {
 #[derive(Clone)]
 pub struct Vu {
     pub v: [[u16; 8]; 32],
-    /// 48 bits per lane, kept zero-extended.
-    pub acc: [u64; 8],
+    /// The 48-bit accumulator per lane, split so every lane operation is 32-bit (vectorisable on
+    /// SSE2 and NEON alike): bits 31..0, and bits 47..32 sign-extended.
+    pub acc_lo: [u32; 8],
+    pub acc_hi: [i32; 8],
     pub vco: u16,
     pub vcc: u16,
     pub vce: u8,
@@ -45,38 +47,59 @@ pub struct Vu {
 
 impl Default for Vu {
     fn default() -> Vu {
-        Vu { v: [[0; 8]; 32], acc: [0; 8], vco: 0, vcc: 0, vce: 0, div_in: 0, div_out: 0, dp: false }
+        Vu { v: [[0; 8]; 32], acc_lo: [0; 8], acc_hi: [0; 8], vco: 0, vcc: 0, vce: 0, div_in: 0, div_out: 0, dp: false }
     }
 }
-
-const ACC_MASK: u64 = (1 << 48) - 1;
 
 #[inline]
 fn sext48(a: u64) -> i64 {
     ((a << 16) as i64) >> 16
 }
 
-/// The accumulator keeps 48 bits: clamps see the wrapped value (nemu64-test's "accumulator
-/// itself overflowed").
-#[inline]
-fn wrap48(a: i64) -> i64 {
-    sext48(a as u64 & ACC_MASK)
-}
-
-/// Signed clamp of the accumulator's bits 47..16.
-#[inline]
-fn clamp_hi(acc: i64) -> u16 {
-    let x = (acc >> 16) as i32;
-    x.clamp(-32768, 32767) as u16
+/// Signed clamp of the accumulator's bits 47..16 (`hi` is bits 47..32, sign-extended).
+#[inline(always)]
+fn clamp_hi(hi: i32, lo: u32) -> u16 {
+    let x = hi << 16 | (lo >> 16) as i32;
+    // Shifts, a compare and a select rather than min/max, which baseline x86-64 lacks for i32
+    // lanes: x fits in 16 bits when bits 31..15 are all equal; else 7FFFh or 8000h by sign.
+    let saturated = ((x >> 31) ^ 0x7FFF) as u16;
+    if x >> 15 == x >> 31 { x as u16 } else { saturated }
 }
 
 /// VMADN/VMADL's clamp: the low half when the accumulator fits in 32 signed bits, else 0 or
-/// FFFFh by sign.
-#[inline]
-fn clamp_lo(acc: i64) -> u16 {
-    // Written as selects, not branches: the lanes' signs are data, and mispredicts dominated.
-    let saturated = if acc < 0 { 0 } else { 0xFFFF };
-    if acc == acc as i32 as i64 { acc as u16 } else { saturated }
+/// FFFFh by sign. Selects, not branches: the lanes' signs are data.
+#[inline(always)]
+fn clamp_lo(hi: i32, lo: u32) -> u16 {
+    let saturated = if hi < 0 { 0 } else { 0xFFFF };
+    if hi == (lo as i32) >> 31 { lo as u16 } else { saturated }
+}
+
+/// VMULU/VMACU's clamp: 0 below zero, FFFFh from 2^31, else bits 31..16.
+#[inline(always)]
+fn clamp_u(hi: i32, lo: u32) -> u16 {
+    let over = if hi > 0 || (lo as i32) < 0 { 0xFFFF } else { (lo >> 16) as u16 };
+    if hi < 0 { 0 } else { over }
+}
+
+/// vt's lanes as broadcast modifier `e` selects them (`BROADCAST`), as fixed shuffles: a
+/// table-indexed gather was most of a vector op's time.
+#[inline(always)]
+fn broadcast(v: &[u16; 8], e: usize) -> [u16; 8] {
+    macro_rules! pick {
+        ($($i:literal),*) => {
+            [$(v[$i]),*]
+        };
+    }
+    match e {
+        2 => pick!(0, 0, 2, 2, 4, 4, 6, 6),
+        3 => pick!(1, 1, 3, 3, 5, 5, 7, 7),
+        4 => pick!(0, 0, 0, 0, 4, 4, 4, 4),
+        5 => pick!(1, 1, 1, 1, 5, 5, 5, 5),
+        6 => pick!(2, 2, 2, 2, 6, 6, 6, 6),
+        7 => pick!(3, 3, 3, 3, 7, 7, 7, 7),
+        8..=15 => [v[e & 7]; 8],
+        _ => *v,
+    }
 }
 
 /// VMULQ/VMACQ's output: bits 32..17 clamped, the low nibble cleared.
@@ -107,7 +130,33 @@ impl Vu {
 
     #[inline]
     fn acc_lo(&mut self, i: usize, x: u16) {
-        self.acc[i] = (self.acc[i] & !0xFFFF) | x as u64;
+        self.acc_lo[i] = (self.acc_lo[i] & !0xFFFF) | x as u32;
+    }
+
+    /// Lane `i`'s accumulator as a sign-extended 48-bit value.
+    #[inline]
+    pub fn acc(&self, i: usize) -> i64 {
+        (self.acc_hi[i] as i64) << 32 | self.acc_lo[i] as i64
+    }
+
+    /// Sets lane `i`'s accumulator to the low 48 bits of `a`.
+    #[inline]
+    fn set_acc(&mut self, i: usize, a: i64) {
+        self.acc_lo[i] = a as u32;
+        self.acc_hi[i] = ((a >> 32) as i32) << 16 >> 16;
+    }
+
+    /// The multiply family, one lane: adds to the accumulator (or, without `accumulate`, sets it
+    /// to) the 48-bit addend (`hi` sign-extended, `lo`), wrapping at 48 bits, in 32-bit pieces.
+    /// Returns the new (hi, lo).
+    #[inline(always)]
+    fn mac(&mut self, i: usize, accumulate: bool, hi: i32, lo: u32) -> (i32, u32) {
+        let (ah, al) = if accumulate { (self.acc_hi[i], self.acc_lo[i]) } else { (0, 0) };
+        let l = al.wrapping_add(lo);
+        let h = (ah.wrapping_add(hi).wrapping_add((l < al) as i32)) << 16 >> 16;
+        self.acc_lo[i] = l;
+        self.acc_hi[i] = h;
+        (h, l)
     }
 
     // ---- COP2: moves and computation ------------------------------------------------------
@@ -153,67 +202,59 @@ impl Vu {
         }
     }
 
-    pub(crate) fn compute(&mut self, op: u32) {
+    pub fn compute(&mut self, op: u32) {
         let e = ((op >> 21) & 15) as usize;
         let vt = ((op >> 16) & 31) as usize;
         let vs = ((op >> 11) & 31) as usize;
         let vd = ((op >> 6) & 31) as usize;
         let funct = op & 0x3F;
         let s = self.v[vs];
-        let t: [u16; 8] = if e < 2 { self.v[vt] } else { std::array::from_fn(|i| self.v[vt][BROADCAST[e][i]]) };
+        let t = broadcast(&self.v[vt], e);
         let mut d = [0u16; 8];
         match funct {
-            // Multiplies: a = vs, b = vt.
+            // Multiplies: a = vs, b = vt. Each is a 48-bit addend from a 32-bit product.
             0x00 | 0x01 | 0x08 | 0x09 => {
+                // VMULF/VMULU/VMACF/VMACU: 2*s*t, plus 8000h rounding when not accumulating.
                 let accumulate = funct & 8 != 0;
-                let unsigned = funct & 1 != 0;
+                let round = if accumulate { 0 } else { 0x8000 };
+                let mut acc = [(0, 0); 8];
                 for i in 0..8 {
-                    let p = (s[i] as i16 as i32 * t[i] as i16 as i32) as i64 * 2;
-                    let a = wrap48(if accumulate { sext48(self.acc[i]) + p } else { p + 0x8000 });
-                    d[i] = if unsigned {
-                        if a < 0 {
-                            0
-                        } else if a & !0x7FFF_FFFF != 0 {
-                            0xFFFF
-                        } else {
-                            (a >> 16) as u16
-                        }
-                    } else {
-                        clamp_hi(a)
-                    };
-                    self.acc[i] = a as u64 & ACC_MASK;
+                    let p = s[i] as i16 as i32 * t[i] as i16 as i32;
+                    let lo = ((p << 1) as u32).wrapping_add(round);
+                    let hi = (p >> 31) + (lo < round) as i32;
+                    acc[i] = self.mac(i, accumulate, hi, lo);
                 }
+                d = if funct & 1 != 0 { acc.map(|(h, l)| clamp_u(h, l)) } else { acc.map(|(h, l)| clamp_hi(h, l)) };
             }
             0x04 | 0x0C => {
+                // VMUDL/VMADL: (s*t) >> 16, unsigned.
                 for i in 0..8 {
-                    let p = ((s[i] as u32 * t[i] as u32) >> 16) as i64;
-                    let a = wrap48(if funct == 0x0C { sext48(self.acc[i]) + p } else { p });
-                    d[i] = clamp_lo(a);
-                    self.acc[i] = a as u64 & ACC_MASK;
+                    let (h, l) = self.mac(i, funct == 0x0C, 0, (s[i] as u32 * t[i] as u32) >> 16);
+                    d[i] = clamp_lo(h, l);
                 }
             }
             0x05 | 0x0D => {
+                // VMUDM/VMADM: signed s times unsigned t.
                 for i in 0..8 {
-                    let p = (s[i] as i16 as i32 * t[i] as i32) as i64;
-                    let a = wrap48(if funct == 0x0D { sext48(self.acc[i]) + p } else { p });
-                    d[i] = clamp_hi(a);
-                    self.acc[i] = a as u64 & ACC_MASK;
+                    let p = s[i] as i16 as i32 * t[i] as i32;
+                    let (h, l) = self.mac(i, funct == 0x0D, p >> 31, p as u32);
+                    d[i] = clamp_hi(h, l);
                 }
             }
             0x06 | 0x0E => {
+                // VMUDN/VMADN: unsigned s times signed t.
                 for i in 0..8 {
-                    let p = (s[i] as i32 * t[i] as i16 as i32) as i64;
-                    let a = wrap48(if funct == 0x0E { sext48(self.acc[i]) + p } else { p });
-                    d[i] = clamp_lo(a);
-                    self.acc[i] = a as u64 & ACC_MASK;
+                    let p = s[i] as i32 * t[i] as i16 as i32;
+                    let (h, l) = self.mac(i, funct == 0x0E, p >> 31, p as u32);
+                    d[i] = clamp_lo(h, l);
                 }
             }
             0x07 | 0x0F => {
+                // VMUDH/VMADH: (s*t) << 16.
                 for i in 0..8 {
-                    let p = ((s[i] as i16 as i32 * t[i] as i16 as i32) as i64) << 16;
-                    let a = wrap48(if funct == 0x0F { sext48(self.acc[i]) + p } else { p });
-                    d[i] = clamp_hi(a);
-                    self.acc[i] = a as u64 & ACC_MASK;
+                    let p = s[i] as i16 as i32 * t[i] as i16 as i32;
+                    let (h, l) = self.mac(i, funct == 0x0F, p >> 16, (p << 16) as u32);
+                    d[i] = clamp_hi(h, l);
                 }
             }
             0x03 => {
@@ -222,7 +263,7 @@ impl Vu {
                     let p = ((s[i] as i16 as i64) * (t[i] as i16 as i64)) << 16;
                     let a = p + if p < 0 { 0x1F_0000 } else { 0 };
                     d[i] = q_clamp(a);
-                    self.acc[i] = a as u64 & ACC_MASK;
+                    self.set_acc(i, a);
                 }
             }
             0x0B => {
@@ -230,7 +271,7 @@ impl Vu {
                 for i in 0..8 {
                     // With bit 21 clear, the accumulator moves 200000h toward zero (judged by its
                     // bits from 22 up); then it is clamped and shifted as VMULQ's (nemu64-test).
-                    let mut a = sext48(self.acc[i]);
+                    let mut a = self.acc(i);
                     if a & 0x20_0000 == 0 {
                         let upper = (a >> 22) as i32;
                         if upper < 0 {
@@ -240,23 +281,23 @@ impl Vu {
                         }
                     }
                     d[i] = q_clamp(a);
-                    self.acc[i] = a as u64 & ACC_MASK;
+                    self.set_acc(i, a);
                 }
             }
             0x02 | 0x0A => {
                 // VRNDP / VRNDN: add vt (shifted up 16 when vs's register number is odd) to the
                 // accumulator when it is non-negative (P) or negative (N), then clamp.
                 for i in 0..8 {
-                    let mut a = sext48(self.acc[i]);
+                    let mut a = self.acc(i);
                     let mut v = t[i] as i16 as i64;
                     if vs & 1 != 0 {
                         v <<= 16;
                     }
                     if (funct == 0x02) == (a >= 0) {
-                        a = sext48((a + v) as u64 & ACC_MASK);
+                        a = sext48((a + v) as u64);
                     }
-                    d[i] = clamp_hi(a);
-                    self.acc[i] = a as u64 & ACC_MASK;
+                    self.set_acc(i, a);
+                    d[i] = clamp_hi(self.acc_hi[i], self.acc_lo[i]);
                 }
             }
             0x10 | 0x11 => {
@@ -311,9 +352,9 @@ impl Vu {
                 // VSAR: e 8-10 read the accumulator's high, middle and low words.
                 for i in 0..8 {
                     d[i] = match e {
-                        8 => (self.acc[i] >> 32) as u16,
-                        9 => (self.acc[i] >> 16) as u16,
-                        10 => self.acc[i] as u16,
+                        8 => self.acc_hi[i] as u16,
+                        9 => (self.acc_lo[i] >> 16) as u16,
+                        10 => self.acc_lo[i] as u16,
                         _ => 0,
                     };
                 }

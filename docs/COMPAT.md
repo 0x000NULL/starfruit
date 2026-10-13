@@ -119,6 +119,17 @@ edges. The silhouette's partial coverage is left for the VI's AA filter (M7).
   at each standard's VI clock, the picture the raw framebuffer window (scaler, filters and
   interlace are M7).
 
+## Speed paths (M2.5)
+
+None is per game. The **idle fast path** (`N64::idle`) is found by its pattern wherever it is: a
+`beq x,x,-1` (rs = rt) whose delay slot is a NOP, both words in plain RDRAM, entered with no
+branch pending; any game's idle loop of that shape takes it and no address is listed anywhere
+(SM64's libultra idle thread happens to be at 80246DD8h). It is exact: the loop's effects
+(PC, Random, Count, time) are accounted for without running it, up to just before anything that
+could raise an interrupt. The **fetch-page cache** reuses the last instruction page's
+translation while Status, the ASID and the TLB are unchanged. `STARFRUIT_INTERPRETER=reference`
+turns both off; CI runs every gate in both modes, and `tests/titles.rs` runs both in lockstep.
+
 ## Exit titles
 
 Carts in `STARFRUIT_ROMS` (sha1s in its MANIFEST). "Boots": the IPL3 accepts the seed and
