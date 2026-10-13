@@ -9,11 +9,8 @@ use starfruit_test::{open, tests_dir};
 
 /// Failing tests allowed, by name prefix, with the reason.
 const EXCLUDED: &[(&str, &str)] = &[
-    // M2: the RSP stays halted until then.
-    ("RSP ", "the RSP: M2"),
-    ("SP Register Read Access From RSP", "the RSP: M2"),
-    ("SP Semaphore Register (", "the RSP: M2"),
-    ("SP Set/Clear Halt", "the RSP: M2"),
+    // M2's RDP step (start-valid asks the RDP to freeze).
+    ("RSP STATUS: start-valid", "the RDP's freeze: M2"),
     ("RDP ", "the RDP: M2"),
     // M7.
     ("cache: ", "VR4300 caches are not modelled (the brief: cache ops as needed): M7"),

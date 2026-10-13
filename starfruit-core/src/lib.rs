@@ -7,10 +7,12 @@ pub mod boot;
 pub mod cart;
 pub mod cpu;
 pub mod rdram;
+pub mod rsp;
 pub mod system;
 
 use cart::Cart;
 use cpu::Cpu;
+use rsp::Rsp;
 use system::{System, vi_reg};
 
 /// A picture: RGBA8, `width` x `height`.
@@ -23,6 +25,7 @@ pub struct Frame {
 
 pub struct N64 {
     pub cpu: Cpu,
+    pub rsp: Rsp,
     pub sys: System,
     /// Fields run since boot.
     pub frames: u64,
@@ -34,7 +37,7 @@ impl N64 {
         let mut sys = System::new(cart, expansion_pak);
         let mut cpu = Cpu::default();
         boot::hle(&mut cpu, &mut sys);
-        N64 { cpu, sys, frames: 0 }
+        N64 { cpu, rsp: Rsp::default(), sys, frames: 0 }
     }
 
     /// Runs until the VI starts its next field (bounded by two frames' worth of cycles).
@@ -42,9 +45,18 @@ impl N64 {
         let limit = self.sys.cycles + 2 * system::CYCLES_PER_FRAME_PAL;
         self.sys.frame_done = false;
         while !self.sys.frame_done && self.sys.cycles < limit {
-            self.cpu.step(&mut self.sys);
+            self.step();
         }
         self.frames += 1;
+    }
+
+    /// One CPU instruction, then the RSP for the time it took.
+    #[inline]
+    pub fn step(&mut self) {
+        let before = self.sys.cycles;
+        self.cpu.step(&mut self.sys);
+        let spent = (self.sys.cycles - before) as u32;
+        self.rsp.run(&mut self.sys, spent);
     }
 
     /// What the guest printed through ISViewer.

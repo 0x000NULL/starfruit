@@ -28,9 +28,20 @@ Every test ROM and title Starfruit runs, with its result. CI runs the suite on e
 **Thar0**: DIV with an operand that is not a sign-extended word is UNPREDICTABLE in MIPS III; the
 VR4300's result for it is not modelled, so only DIV's 11 valid-operand records are compared.
 
+**krom RSPTest** (M2, `krom_rsp.rs`; 47 of 56 pass)
+- `RSPCP2V073`, `RSPCP2VACC`, `RSPCP2VEXTN`, `RSPCP2VEXTQ`, `RSPCP2VEXTT`, `RSPCP2VSAC`: reserved
+  vector opcodes. nemu64-test, which asserts against a console, has all of these write vs+vt to
+  the accumulator's low lane and zero vd, and Starfruit passes it. krom's stored expectations
+  differ (VACC looks like the low lane accumulating vs from the previous row) and cannot both be
+  right. nemu64-test wins because its tests are cross-checked on hardware. No game uses these
+  encodings.
+- `DMAAlignment-SP-TO`, `DMAAlignment-SP-FROM`: the data rows pass. What fails are the register
+  readbacks taken mid-transfer and a second DMA queued while the first is busy. SP DMA is
+  instant here (M7).
+- `RSPXBUSRDP`: no verdict until the RDP fetches commands over the XBUS (M2's RDP step).
+
 **nemu64-test**
-- M2: the RSP (it stays halted: `RSP *`, the RSP side of `SP Register Read Access From RSP`,
-  `SP Semaphore Register (...)`, `SP Set/Clear Halt`) and the RDP (`RDP *`).
+- M2: the RDP (`RDP *`), and `RSP STATUS: start-valid`, which needs the RDP to freeze.
 - M7: the VR4300 instruction and data caches are not modelled (the brief: "the cache ops as
   needed"; CACHE checks its alignment and privilege and is otherwise a no-op): `cache:`,
   `data cache:`, `icache:`, `CACHE`, `DCACHE:`, `ICACHE:`. The PI: misaligned and short DMA
@@ -51,7 +62,7 @@ VR4300's result for it is not modelled, so only DIV's 11 valid-operand records a
   Nintendo's 6101/6102/6103 IPL3s configure 8 MB with it.
 - **PIF:** no CIC challenge exchange yet (run command bit 02h, n64brew "PIF-NUS"): the 6105
   games use it after boot (M2).
-- **RCP:** the RSP stays halted (M2); the RDP is not drawn (M2); the AI is inert (M4); the PIF's
+- **RCP:** the RSP runs microcode (M2: krom RSPTest and nemu64-test's RSP tests); the RDP is not drawn (M2); the AI is inert (M4); the PIF's
   joybus answers controller 1 status/read only (M3/M5); VI timing is the line count of H/V_SYNC
   at each standard's VI clock, the picture the raw framebuffer window (scaler, filters and
   interlace are M7).

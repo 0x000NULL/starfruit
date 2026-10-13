@@ -119,6 +119,8 @@ pub struct Sp {
     pub status: u32,
     pub semaphore: bool,
     pub pc: u32,
+    /// Set when the CPU writes SP_PC: the RSP drops a pending branch.
+    pub pc_written: bool,
     pub busy_until: u64,
 }
 
@@ -133,6 +135,7 @@ impl Default for Sp {
             status: SP_HALTED,
             semaphore: false,
             pc: 0,
+            pc_written: false,
             busy_until: 0,
         }
     }
@@ -187,7 +190,6 @@ pub struct System {
 }
 
 /// Values of `System::warned`.
-const WARN_RSP: u32 = 1 << 0;
 const WARN_RDP: u32 = 1 << 1;
 
 impl System {
@@ -410,7 +412,10 @@ impl System {
                 self.sp.mem[a..a + 4].copy_from_slice(&v.to_be_bytes());
             }
             0x040 if addr & 0xF_0000 == 0x4_0000 => self.sp_write(off & 0x1F, v),
-            0x040 if addr & 0xF_0000 == 0x8_0000 => self.sp.pc = v & 0xFFC,
+            0x040 if addr & 0xF_0000 == 0x8_0000 => {
+                self.sp.pc = v & 0xFFC;
+                self.sp.pc_written = true;
+            }
             0x041 => {
                 let i = ((off >> 2) & 7) as usize;
                 if i == 3 {
@@ -548,10 +553,26 @@ impl System {
         } else if v & (1 << 4) != 0 && v & (1 << 3) == 0 {
             self.mi.intr |= intr::SP;
         }
-        if self.sp.status & SP_HALTED == 0 {
-            // The RSP arrives at M2: it stays halted (noted once).
-            self.warned |= WARN_RSP;
-            self.sp.status |= SP_HALTED;
+    }
+
+    /// The RSP's BREAK: halted and broke, and the SP interrupt when INTBREAK is set.
+    pub(crate) fn rsp_break(&mut self) {
+        self.sp.status |= SP_HALTED | SP_BROKE;
+        if self.sp.status & SP_INTBREAK != 0 {
+            self.mi.intr |= intr::SP;
+        }
+    }
+
+    /// The RSP's COP0 registers 0-7 are the SP's, 8-15 the DP's (n64brew "RSP Interface").
+    pub(crate) fn rsp_cop0_read(&mut self, rd: usize) -> u32 {
+        if rd < 8 { self.sp_read((rd as u32) << 2) } else { self.read_reg(0x0410_0000 | ((rd as u32 & 7) << 2)) }
+    }
+
+    pub(crate) fn rsp_cop0_write(&mut self, rd: usize, v: u32) {
+        if rd < 8 {
+            self.sp_write((rd as u32) << 2, v);
+        } else {
+            self.write_reg(0x0410_0000 | ((rd as u32 & 7) << 2), v);
         }
     }
 

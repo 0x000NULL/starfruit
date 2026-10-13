@@ -90,7 +90,7 @@ fn run() -> Result<bool> {
                         ring.pop_front();
                     }
                     ring.push_back((pc, op));
-                    n64.cpu.step(&mut n64.sys);
+                    n64.step();
                 }
                 n64.frames += 1;
             }
