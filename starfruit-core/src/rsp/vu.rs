@@ -29,6 +29,7 @@ const BROADCAST: [[usize; 8]; 16] = {
 };
 
 #[derive(Clone)]
+#[cfg_attr(feature = "savestate", derive(serde::Serialize, serde::Deserialize))]
 pub struct Vu {
     pub v: [[u16; 8]; 32],
     /// The 48-bit accumulator per lane, split so every lane operation is 32-bit (vectorisable on

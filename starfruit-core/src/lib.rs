@@ -12,6 +12,21 @@ pub mod rdram;
 pub mod rsp;
 pub mod system;
 
+/// serde for byte arrays longer than serde's 32 (save states).
+#[cfg(feature = "savestate")]
+pub(crate) mod byte_array {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer, const N: usize>(a: &[u8; N], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(a)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, const N: usize>(d: D) -> Result<[u8; N], D::Error> {
+        let v = Vec::<u8>::deserialize(d)?;
+        v.try_into().map_err(|v: Vec<u8>| serde::de::Error::invalid_length(v.len(), &"the array's length"))
+    }
+}
+
 use cart::Cart;
 use cpu::{Bus, Cpu};
 use rsp::Rsp;
@@ -24,6 +39,18 @@ pub struct Frame {
     pub height: u32,
     pub rgba: Vec<u8>,
 }
+
+/// A save state that could not be loaded.
+#[derive(Debug)]
+pub struct StateError(pub String);
+
+impl std::fmt::Display for StateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "save state: {}", self.0)
+    }
+}
+
+impl std::error::Error for StateError {}
 
 pub struct N64 {
     pub cpu: Cpu,
@@ -47,6 +74,33 @@ impl N64 {
         let serial_rdp = reference || std::env::var("STARFRUIT_RDP").is_ok_and(|v| v == "serial");
         sys.set_rdp_threaded(!serial_rdp);
         N64 { cpu, rsp: Rsp::default(), sys, frames: 0, reference }
+    }
+
+    /// The machine as a save state: bincode of the CPU, RSP, System and field count (not the
+    /// cartridge: a state belongs to its game, and `load_state` keeps the one running).
+    #[cfg(feature = "savestate")]
+    pub fn save_state(&self) -> Vec<u8> {
+        bincode::serialize(&(&self.cpu, &self.rsp, &self.sys, self.frames)).expect("serialising the machine")
+    }
+
+    /// Restores a state from `save_state`, keeping the running cartridge, the interpreter mode
+    /// and where the RDP runs.
+    #[cfg(feature = "savestate")]
+    pub fn load_state(&mut self, state: &[u8]) -> Result<(), StateError> {
+        let (mut cpu, rsp, mut sys, frames): (Cpu, Rsp, System, u64) =
+            bincode::deserialize(state).map_err(|e| StateError(e.to_string()))?;
+        if sys.rdram.mem.len() != self.sys.rdram.mem.len() {
+            return Err(StateError("the state has a different RDRAM size (Expansion Pak)".into()));
+        }
+        sys.cart = std::mem::replace(&mut self.sys.cart, Cart::detached());
+        cpu.cached = !self.reference;
+        sys.set_rdp_threaded(self.sys.rdp.threaded);
+        self.cpu = cpu;
+        self.rsp = rsp;
+        // The old System drops here, stopping its RDP worker before its RDRAM goes.
+        self.sys = sys;
+        self.frames = frames;
+        Ok(())
     }
 
     /// Whether this is the reference interpreter.

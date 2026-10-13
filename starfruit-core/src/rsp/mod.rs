@@ -140,6 +140,7 @@ fn decode(op: u32) -> K {
 }
 
 #[derive(Clone)]
+#[cfg_attr(feature = "savestate", derive(serde::Serialize, serde::Deserialize))]
 pub struct Rsp {
     pub r: [u32; 32],
     /// The target of a taken branch, applied after the delay slot.
@@ -149,8 +150,14 @@ pub struct Rsp {
     debt: u64,
     /// Instructions executed (speed reporting).
     pub retired: u64,
-    /// IMEM as words and their decoded operations, valid while `Sp::imem_clean`.
+    /// IMEM as words and their decoded operations, valid while `Sp::imem_clean` (which a loaded
+    /// state starts false, so this is rebuilt).
+    #[cfg_attr(feature = "savestate", serde(skip, default = "blank_code"))]
     code: Box<[(u32, K); 1024]>,
+}
+
+fn blank_code() -> Box<[(u32, K); 1024]> {
+    Box::new([(0, K::Sll); 1024])
 }
 
 impl Default for Rsp {
@@ -161,7 +168,7 @@ impl Default for Rsp {
             vu: Vu::default(),
             debt: 0,
             retired: 0,
-            code: Box::new([(0, K::Sll); 1024]),
+            code: blank_code(),
         }
     }
 }

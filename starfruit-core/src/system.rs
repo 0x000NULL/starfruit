@@ -181,8 +181,11 @@ pub struct Dp {
 pub const ISV_BASE: u32 = 0x13FF_0000;
 pub const ISV_SIZE: u32 = 0x1_0000;
 
+#[cfg_attr(feature = "savestate", derive(serde::Serialize, serde::Deserialize))]
 pub struct System {
     pub rdram: Rdram,
+    /// Not in save states: `N64::load_state` keeps the running cartridge.
+    #[cfg_attr(feature = "savestate", serde(skip, default = "Cart::detached"))]
     pub cart: Cart,
     pub mi: Mi,
     pub vi: Vi,
@@ -194,6 +197,7 @@ pub struct System {
     pub dp: Dp,
     /// The RDP, serial or on its worker thread (`rdp::unit`).
     pub rdp: RdpUnit,
+    #[cfg_attr(feature = "savestate", serde(with = "crate::byte_array"))]
     pub pif_ram: [u8; 64],
     pub isviewer: Vec<u8>,
     /// What the guest printed through ISViewer.

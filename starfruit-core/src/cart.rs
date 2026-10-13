@@ -165,6 +165,19 @@ impl std::fmt::Debug for Cart {
 }
 
 impl Cart {
+    /// No cartridge: what a deserialised save state holds until `N64::load_state` puts the
+    /// running cartridge back (states never carry the ROM).
+    pub fn detached() -> Cart {
+        Cart {
+            rom: Vec::new(),
+            order: ByteOrder::Big,
+            header: parse_header(&[0; 0x40]),
+            cic: Cic::C6102,
+            cic_source: CicSource::Assumed,
+            ipl3_crc: 0,
+        }
+    }
+
     /// Loads an image in any byte order.
     pub fn new(mut rom: Vec<u8>) -> Result<Cart, CartError> {
         if rom.len() < BOOT_SIZE {
