@@ -383,13 +383,14 @@ impl Cop0 {
         self.status & bit != 0
     }
 
-    /// Records a faulting virtual address: BadVAddr, and for TLB exceptions Context, XContext and
+    /// Records a faulting virtual address: BadVAddr, Context and XContext's BadVPN2 (address
+    /// errors update them too: krom's CPUTest/Exceptions/Unaligned), and for TLB exceptions
     /// EntryHi.VPN2 (with the current ASID).
     pub fn set_bad_vaddr(&mut self, exc: Exc, vaddr: u64) {
         self.bad_vaddr = vaddr;
+        self.context = (self.context & !0x7F_FFF0) | ((vaddr >> 13) & 0x7_FFFF) << 4;
+        self.x_context = (self.x_context & !0x1_FFFF_FFF0) | ((vaddr >> 13) & 0x7FF_FFFF) << 4 | ((vaddr >> 62) & 3) << 31;
         if exc.is_tlb() {
-            self.context = (self.context & !0x7F_FFF0) | ((vaddr >> 13) & 0x7_FFFF) << 4;
-            self.x_context = (self.x_context & !0x1_FFFF_FFF0) | ((vaddr >> 13) & 0x7FF_FFFF) << 4 | ((vaddr >> 62) & 3) << 31;
             self.entry_hi = (vaddr & 0xC000_00FF_FFFF_E000) | (self.entry_hi & 0xFF);
         }
     }

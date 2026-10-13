@@ -23,7 +23,8 @@ foreach ($line in Get-Content (Join-Path $root 'scripts\tests-pin.txt')) {
     $name, $repo, $sha = $line -split '\s+'
     $dst = Join-Path $TestsDir $name
     $pinFile = Join-Path $dst '.starfruit-pin'
-    if ((Test-Path $pinFile) -and ((Get-Content $pinFile -TotalCount 1).Trim() -eq $sha)) {
+    $marker = if ($name -eq 'krom') { "$sha spec-3" } else { $sha }
+    if ((Test-Path $pinFile) -and ((Get-Content $pinFile -TotalCount 1).Trim() -eq $marker)) {
         Write-Host "${name}: cached at $sha"
         continue
     }
@@ -33,7 +34,7 @@ foreach ($line in Get-Content (Join-Path $root 'scripts\tests-pin.txt')) {
         git -C $dst init -q
         git -C $dst remote add origin "https://github.com/$repo"
         git -C $dst config core.sparseCheckout true
-        $patterns = foreach ($d in 'CPUTest', 'CP1', 'RSPTest', 'RDP', 'RDPTest') { "/$d/**/*.N64"; "/$d/**/*.png" }
+        $patterns = @(foreach ($d in 'CPUTest', 'CP1', 'RSPTest', 'RDP', 'RDPTest') { "/$d/**/*.N64"; "/$d/**/*.n64"; "/$d/**/*.png" }) + '/CPUTest/CPU/ADD/Font*.bin'
         [System.IO.File]::WriteAllLines((Join-Path $dst '.git\info\sparse-checkout'), $patterns)
         git -C $dst fetch -q --depth 1 --filter=blob:none origin $sha
         if ($LASTEXITCODE) { throw "${name}: fetch failed" }
@@ -47,6 +48,6 @@ foreach ($line in Get-Content (Join-Path $root 'scripts\tests-pin.txt')) {
         if ($LASTEXITCODE) { throw "${name}: extract failed" }
         Remove-Item $tgz
     }
-    Set-Content -Path $pinFile -Value $sha -NoNewline
+    Set-Content -Path $pinFile -Value $marker -NoNewline
     Write-Host "${name}: fetched $repo@$sha"
 }

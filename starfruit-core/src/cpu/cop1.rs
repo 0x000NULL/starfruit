@@ -147,6 +147,76 @@ fn overflow_f32(neg: bool, rm: Rm) -> f32 {
 }
 
 impl Fpu {
+    /// PCycles an arithmetic instruction occupies the pipeline (manual Table 7-14). A multiply,
+    /// divide, square root or convert finishes in 2 when its result is trivial (manual 7.5.6):
+    /// a zero, infinite or NaN source, or (multiply) a power-of-two source. The caller charges
+    /// the cycles beyond 2: krom's CPUTest/CP1/TIMINGNTSC shows the rest overlapping.
+    pub fn cycles(&self, op: u32, fr: bool) -> u32 {
+        let fmt = (op >> 21) & 31;
+        let double = fmt == 17;
+        let funct = op & 0x3F;
+        let (fs, ft) = (((op >> 11) & 31) as usize, ((op >> 16) & 31) as usize);
+        // (exponent all zeros or all ones, mantissa zero) for each source.
+        let class = |n: usize| -> (bool, bool) {
+            if double {
+                let v = self.get64(n, fr);
+                let e = (v >> 52) & 0x7FF;
+                (e == 0 || e == 0x7FF, v & 0xF_FFFF_FFFF_FFFF == 0)
+            } else {
+                let v = self.get32(n, fr) as u64;
+                let e = (v >> 23) & 0xFF;
+                (e == 0 || e == 0xFF, v & 0x7F_FFFF == 0)
+            }
+        };
+        let float = fmt == 16 || fmt == 17;
+        let trivial = |n: usize| float && class(n).0;
+        let full = match funct {
+            // ADD/SUB: 3, of which krom's timing loop sees 2 beyond the overlap.
+            0 | 1 => 4,
+            2 => {
+                let pow2 = |n: usize| float && class(n).1;
+                if trivial(fs) || trivial(ft) || pow2(fs) || pow2(ft) {
+                    return 2;
+                }
+                if double { 8 } else { 5 }
+            }
+            3 => {
+                if trivial(fs) || trivial(ft) {
+                    return 2;
+                }
+                if double { 58 } else { 29 }
+            }
+            4 => {
+                if trivial(fs) {
+                    return 2;
+                }
+                if double { 58 } else { 29 }
+            }
+            5..=7 => 1,
+            8..=15 | 36 | 37 => 5,
+            // CVT.S: from D 2, from W/L 5. CVT.D: from S 1, from W/L 5.
+            32 => {
+                if double {
+                    2
+                } else {
+                    5
+                }
+            }
+            33 => {
+                if fmt == 16 {
+                    1
+                } else {
+                    5
+                }
+            }
+            _ => 1,
+        };
+        // Conversions to floating point finish early for a trivial source (a fixed-point zero
+        // too); conversions to fixed point never do (krom's CPUTest/CP1/TIMINGNTSC).
+        let fixed_zero = (fmt == 20 && self.get32(fs, fr) == 0) || (fmt == 21 && self.get64(fs, fr) == 0);
+        if matches!(funct, 32 | 33) && (trivial(fs) || fixed_zero) { full.min(2) } else { full }
+    }
+
     fn rm(&self) -> Rm {
         match self.fcr31 & FCR31_RM {
             0 => Rm::Nearest,

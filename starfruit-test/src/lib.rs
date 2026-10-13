@@ -1,5 +1,7 @@
 //! The harness library: where the test ROMs and commercial carts live, and opening images.
 
+pub mod krom;
+
 use anyhow::{Context, Result, bail};
 use starfruit_core::cart::Cart;
 use std::io::Read;

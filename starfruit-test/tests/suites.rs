@@ -33,7 +33,7 @@ fn suites_are_at_their_pins() {
     for (name, sha) in pins() {
         let got = std::fs::read_to_string(dir.join(&name).join(".starfruit-pin"))
             .unwrap_or_else(|_| panic!("{name} is not fetched: run scripts/fetch-tests"));
-        assert_eq!(got.trim(), sha, "{name} is at the wrong commit: run scripts/fetch-tests");
+        assert_eq!(got.split_whitespace().next().unwrap_or(""), sha, "{name} is at the wrong commit: run scripts/fetch-tests");
     }
 }
 

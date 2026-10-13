@@ -30,6 +30,9 @@ struct Args {
     /// Trace the last N instructions before the end (pc and disassembly).
     #[arg(long)]
     trace: Option<usize>,
+    /// Print the krom verdict (PASS/FAIL words on screen), with the fetched krom tree here.
+    #[arg(long)]
+    krom: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -80,6 +83,9 @@ fn run() -> Result<bool> {
     let frame = n64.frame();
     let hash = starfruit_test::frame_hash(&frame);
     println!("frame {} {}x{} {:016x} pc {:08x}", n64.frames, frame.width, frame.height, hash, n64.cpu.pc as u32);
+    if let Some(k) = &args.krom {
+        println!("verdict {:?}", starfruit_test::krom::Reader::new(k)?.verdict(&frame));
+    }
     if let Some(p) = &args.png {
         starfruit_test::write_png(&frame, p)?;
     }

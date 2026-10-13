@@ -8,7 +8,7 @@
 //! and the PIF version. RDRAM is left unconfigured: IPL3 initializes it through the RI.
 
 use crate::cart::Cart;
-use crate::cpu::{Cpu, cop0, reg};
+use crate::cpu::{Cpu, reg};
 use crate::system::System;
 
 /// IPL3's entry point in DMEM.
@@ -36,10 +36,26 @@ pub fn hle(cpu: &mut Cpu, sys: &mut System) {
     cpu.r[reg::S6] = sys.cart.cic.seed() as u64;
     cpu.r[reg::S7] = 0;
     cpu.r[reg::SP] = IPL3_SP;
-    // Kernel mode, interrupts off, COP0 and COP1 usable with 32 FGRs (FR = 1), the normal
-    // exception vectors (there is no PIF ROM to hold bootstrap ones): Starfruit's choice of what
-    // IPL1/IPL2 leave, as no IPL3 depends on more.
-    cpu.cop0.status = cop0::SR_CU0 | (cop0::SR_CU0 << 1) | cop0::SR_FR;
+    // COP0 as a console leaves it after the PIF's stages: the values krom's CP0 and exception
+    // tests (CPUTest/CP0/COP0Register, CPUTest/Exceptions) expect before they touch anything.
+    // Status: CU1, FR, SR (bit 20), KX/SX/UX, kernel mode, interrupts off, normal vectors.
+    let c = &mut cpu.cop0;
+    c.status = 0x2410_00E0;
+    c.cause = 0xB000_007C;
+    c.epc = u64::MAX;
+    c.error_epc = u64::MAX;
+    c.bad_vaddr = u64::MAX;
+    c.context = 0x007F_FFF0;
+    c.x_context = 0xFFFF_FFF0;
+    c.ll_addr = 0xFFFF_FFFF;
+    c.watch_lo = 0xFFFF_FFFB;
+    c.watch_hi = 0xF;
+    c.compare = 0;
+    // The TLB's power-on contents are undefined: every entry is parked in kseg0, which 32-bit
+    // mode never translates, so nothing matches until software writes an entry.
+    for i in 0..32 {
+        cpu.tlb.write(i, 0, 0xFFFF_FFFF_8000_0000 | (i as u64) << 13, 0, 0);
+    }
     cpu.jump(IPL3_ENTRY);
 }
 

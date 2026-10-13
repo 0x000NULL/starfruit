@@ -75,6 +75,10 @@ pub trait Bus {
     fn irq(&self) -> bool {
         false
     }
+    /// PClocks the accesses since the last call stalled the CPU (uncached I/O waits).
+    fn take_stall(&mut self) -> u32 {
+        0
+    }
 }
 
 /// What an access is for (selects the exception codes).
@@ -106,6 +110,9 @@ pub struct Cpu {
     pub retired: u64,
     #[cfg_attr(feature = "savestate", serde(skip))]
     cur: Cur,
+    /// PClocks the instruction now executing stalls the pipeline beyond its one cycle.
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    stall: u32,
 }
 
 /// The instruction now executing, for exceptions raised by it.
@@ -133,6 +140,7 @@ impl Default for Cpu {
             fpu: Fpu::default(),
             retired: 0,
             cur: Cur::default(),
+            stall: 0,
         }
     }
 }
@@ -225,8 +233,6 @@ impl Cpu {
 
     /// Executes one instruction (or takes an interrupt).
     pub fn step<B: Bus>(&mut self, bus: &mut B) {
-        bus.tick(1);
-        self.cop0.tick(1);
         self.cop0.step_random();
         self.cop0.set_ip2(bus.irq());
         let pc = self.pc;
@@ -244,6 +250,10 @@ impl Cpu {
             }
         }
         self.retired += 1;
+        // One PCycle, plus the pipeline stalls (multiply/divide, FPU, uncached I/O).
+        let n = 1 + std::mem::take(&mut self.stall) + bus.take_stall();
+        self.cop0.tick(n);
+        bus.tick(n);
     }
 
     // ---- address translation -----------------------------------------------------------------
@@ -456,6 +466,16 @@ impl Cpu {
         if matches!(f, 0x14 | 0x16 | 0x17 | 0x1C..=0x1F | 0x2C..=0x2F | 0x38 | 0x3A..=0x3C | 0x3E | 0x3F) && !self.ops64() {
             return self.raise(Exc::Ri);
         }
+        // The whole pipeline stalls for a multiply or divide (manual Table 3-12: MULT 5, DMULT 8,
+        // DIV 37, DDIV 69 PCycles). The extra cycles are as measured by krom's
+        // CPUTest/CPU/TIMINGNTSC: a multiply overlaps about one more cycle than a divide.
+        self.stall += match f {
+            0x18 | 0x19 => 3,
+            0x1C | 0x1D => 6,
+            0x1A | 0x1B => 36,
+            0x1E | 0x1F => 67,
+            _ => 0,
+        };
         match f {
             0x00 => self.set32(rd, (t as u32) << sa),
             0x02 => self.set32(rd, (t as u32) >> sa),
@@ -782,6 +802,7 @@ impl Cpu {
                 }
             }
             0x10..=0x1F => {
+                self.stall += self.fpu.cycles(op, fr).saturating_sub(2);
                 if self.fpu.arith(op, fr) == FpuResult::Exception {
                     self.raise(Exc::Fpe);
                 }

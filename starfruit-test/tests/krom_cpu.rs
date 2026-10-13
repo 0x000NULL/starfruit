@@ -1,0 +1,98 @@
+//! M1's gate: krom's CPUTest suite (CPU, CP0, CP1, Exceptions; PeterLemon/N64 @ 7085543) read by
+//! the ROMs' own verdicts (the PASS/FAIL words they draw, `starfruit_test::krom`).
+//!
+//! Every ROM with a verdict must show PASS and no FAIL, except the documented exclusions below
+//! (each with its cause in docs/COMPAT.md); an excluded ROM that starts passing fails this test,
+//! so the list stays honest. ROMs that only display values (FPUCompare, COP1FullMode) are
+//! goldens, pinned in tests/golden.toml once their contact sheet has been reviewed.
+
+use starfruit_test::krom::{Reader, Verdict};
+use starfruit_test::{open, tests_dir};
+use std::path::{Path, PathBuf};
+
+/// ROMs expected to FAIL, with the reason (docs/COMPAT.md "krom CPUTest").
+const EXCLUDED: &[(&str, &str)] = &[
+    ("CPUTIMINGNTSC", "exact instructions-per-field counts: the timing model is approximate by design (within 2.5% per row)"),
+    ("CP1TIMINGNTSC", "exact instructions-per-field counts: the timing model is approximate by design (within 2% per row)"),
+    ("DMAAlignment-PI-ROM-FROM", "PI DMA alignment quirks for odd lengths and addresses: M7"),
+];
+
+/// ROMs without a PASS/FAIL verdict: checked as goldens (pending review).
+fn is_display_only(name: &str) -> bool {
+    name.starts_with("FPUCompare-") || name == "COP1FullMode"
+}
+
+fn roms(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            roms(&p, out);
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("n64")) {
+            out.push(p);
+        }
+    }
+}
+
+/// Runs `path` for `frames` fields and reads its verdict.
+fn verdict(reader: &Reader, path: &Path, frames: u32) -> Verdict {
+    let cart = open(path).unwrap();
+    let mut n64 = starfruit_core::N64::new(cart, true);
+    for _ in 0..frames {
+        n64.run_frame();
+    }
+    reader.verdict(&n64.frame())
+}
+
+#[test]
+fn krom_cputest() {
+    let Some(dir) = tests_dir() else { return };
+    let krom = dir.join("krom");
+    let reader = Reader::new(&krom).expect("krom fonts (run scripts/fetch-tests)");
+    let mut list = Vec::new();
+    roms(&krom.join("CPUTest"), &mut list);
+    list.sort();
+    assert!(list.len() >= 110, "only {} CPUTest ROMs", list.len());
+
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let chunks: Vec<&[PathBuf]> = list.chunks(list.len().div_ceil(threads)).collect();
+    let results: Vec<(String, Verdict)> = std::thread::scope(|s| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .map(|chunk| {
+                let reader = &reader;
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|p| {
+                            let name = p.file_stem().unwrap().to_string_lossy().into_owned();
+                            // The timing tests measure 42 rows of one field each.
+                            let frames = if name.contains("TIMING") { 120 } else { 60 };
+                            (name, verdict(reader, p, frames))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut problems = Vec::new();
+    let mut passed = 0;
+    for (name, v) in &results {
+        let excluded = EXCLUDED.iter().find(|(n, _)| n == name);
+        match (v, excluded, is_display_only(name)) {
+            (Verdict::None, _, true) => {}
+            (Verdict::Pass { .. }, None, false) => passed += 1,
+            (Verdict::Fail { .. }, Some(_), _) => {}
+            (Verdict::Pass { .. }, Some(_), _) => problems.push(format!("{name}: passes now; remove it from EXCLUDED")),
+            (v, _, _) => problems.push(format!("{name}: {v:?}")),
+        }
+    }
+    eprintln!(
+        "krom CPUTest: {passed} pass, {} excluded, {} display-only, of {}",
+        EXCLUDED.len(),
+        results.iter().filter(|(n, _)| is_display_only(n)).count(),
+        results.len()
+    );
+    assert!(problems.is_empty(), "krom CPUTest:\n{}", problems.join("\n"));
+}

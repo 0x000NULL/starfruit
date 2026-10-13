@@ -12,9 +12,19 @@ use crate::rdram::Rdram;
 
 /// The CPU clock (PClock), Hz.
 pub const CPU_HZ: u64 = 93_750_000;
-/// NTSC: CPU cycles per frame at ~60 Hz (exact VI timing is M7).
+/// Rough CPU cycles per field, for run limits only (the VI's own timing is exact, below).
 pub const CYCLES_PER_FRAME_NTSC: u64 = CPU_HZ / 60;
 pub const CYCLES_PER_FRAME_PAL: u64 = CPU_HZ / 50;
+/// The VI clock (n64brew "Video Interface": 13.6 VI clocks per NTSC and MPAL chroma period,
+/// 11.2 per PAL), from the broadcast chroma subcarriers 3.579545, 3.57561149 and
+/// 4.43361875 MHz, in Hz.
+pub const VI_HZ_NTSC: u64 = 48_681_812;
+pub const VI_HZ_MPAL: u64 = 48_628_316;
+pub const VI_HZ_PAL: u64 = 49_656_530;
+/// PClocks an uncached read of an RCP register (or DMEM/IMEM) stalls the CPU: calibrated
+/// against krom's CPUTest/CPU/TIMINGNTSC loop (27.2 PClocks for four 1-cycle instructions and
+/// one VI register read).
+pub const RCP_READ_STALL: u32 = 22;
 
 /// MI interrupt bits.
 pub mod intr {
@@ -44,8 +54,11 @@ pub struct Vi {
     /// CTRL, ORIGIN, WIDTH, V_INTR, V_CURRENT, BURST, V_SYNC, H_SYNC, H_SYNC_LEAP, H_VIDEO,
     /// V_VIDEO, V_BURST, X_SCALE, Y_SCALE (index = offset / 4).
     pub regs: [u32; 14],
-    /// CPU cycle of the next half-line pair.
+    /// CPU cycle of the next line, and its fraction (1/65536 cycles).
     pub next_line: u64,
+    pub line_frac: u32,
+    /// The field (0 or 1) an interlaced picture is on.
+    pub field: u32,
 }
 
 pub mod vi_reg {
@@ -169,6 +182,8 @@ pub struct System {
     pub stick: (i8, i8),
     /// Warned once each about hardware not yet emulated.
     pub warned: u32,
+    /// PClocks the CPU's accesses stalled it since it last asked.
+    pub stall: u32,
 }
 
 /// Values of `System::warned`.
@@ -197,8 +212,9 @@ impl System {
             pad: 0,
             stick: (0, 0),
             warned: 0,
+            stall: 0,
         };
-        s.vi.next_line = s.line_cycles();
+        s.advance_line();
         s.reschedule();
         s
     }
@@ -207,12 +223,23 @@ impl System {
         matches!(self.cart.header.destination, b'D' | b'F' | b'I' | b'P' | b'S' | b'U' | b'X' | b'Y')
     }
 
-    /// CPU cycles per VI line (two half-lines).
-    fn line_cycles(&self) -> u64 {
-        let v_sync = self.vi.regs[vi_reg::V_SYNC] & 0x3FF;
-        let half_lines = if v_sync == 0 { if self.pal() { 625 } else { 525 } } else { v_sync as u64 + 1 };
-        let frame = if self.pal() { CYCLES_PER_FRAME_PAL } else { CYCLES_PER_FRAME_NTSC };
-        (frame * 2 / half_lines).max(1)
+    /// Schedules the next VI line: (H_TOTAL + 1) VI clocks, in CPU cycles with a 16-bit
+    /// fraction carried so lines never drift. H_TOTAL 0 (not yet set) counts as the standard
+    /// line (3093 NTSC/MPAL, 3177 PAL). The PAL leap lines are M7.
+    fn advance_line(&mut self) {
+        let tv = crate::boot::tv_type(&self.cart);
+        let (vi_hz, default) = match tv {
+            0 => (VI_HZ_PAL, 3177),
+            2 => (VI_HZ_MPAL, 3093),
+            _ => (VI_HZ_NTSC, 3093),
+        };
+        let h = match self.vi.regs[7] & 0xFFF {
+            0 => default,
+            n => n as u64,
+        };
+        let fp = ((CPU_HZ << 16) * (h + 1) / vi_hz) + self.vi.line_frac as u64;
+        self.vi.next_line += fp >> 16;
+        self.vi.line_frac = (fp & 0xFFFF) as u32;
     }
 
     fn reschedule(&mut self) {
@@ -243,28 +270,30 @@ impl System {
             self.sp.busy_until = 0;
         }
         while now >= self.vi.next_line {
-            self.vi.next_line += self.line_cycles();
+            self.advance_line();
             self.vi_line();
         }
         self.reschedule();
     }
 
-    /// The VI advances two half-lines; at V_SYNC it wraps (a frame).
+    /// The VI advances one line (two half-lines); past V_TOTAL it starts the next field
+    /// (n64brew: V_CURRENT counts half-lines, bit 0 the field when interlaced (VI_CTRL bit 6)).
     fn vi_line(&mut self) {
-        let v_sync = match self.vi.regs[vi_reg::V_SYNC] & 0x3FF {
+        let v_total = match self.vi.regs[vi_reg::V_SYNC] & 0x3FF {
             0 => {
                 if self.pal() {
-                    624
+                    625
                 } else {
-                    524
+                    525
                 }
             }
             n => n,
         };
         let cur = self.vi.regs[vi_reg::V_CURRENT] + 2;
-        let cur = if cur > v_sync {
+        let cur = if cur > v_total {
             self.frame_done = true;
-            0
+            self.vi.field = if self.vi.regs[vi_reg::CTRL] & 0x40 != 0 { self.vi.field ^ 1 } else { 0 };
+            self.vi.field
         } else {
             cur
         };
@@ -706,6 +735,7 @@ impl Bus for System {
             0x0000_0000..=0x03EF_FFFF => Ok(self.rdram_read(paddr, size)),
             0x03F0_0000..=0x03FF_FFFF => Ok(self.rdram.read_reg(paddr & 0xF_FFFF) as u64),
             0x0400_0000..=0x04FF_FFFF => {
+                self.stall += RCP_READ_STALL;
                 if paddr < 0x0404_0000 && size != Size::Word {
                     // DMEM/IMEM take any size.
                     let a = (paddr & 0x1FFF) as usize;
@@ -781,5 +811,10 @@ impl Bus for System {
     #[inline]
     fn irq(&self) -> bool {
         self.mi.intr & self.mi.mask != 0
+    }
+
+    #[inline]
+    fn take_stall(&mut self) -> u32 {
+        std::mem::take(&mut self.stall)
     }
 }
