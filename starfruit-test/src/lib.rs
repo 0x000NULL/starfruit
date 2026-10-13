@@ -49,6 +49,61 @@ pub fn read_image(path: &Path) -> Result<Vec<u8>> {
     Ok(rom)
 }
 
+/// Reads a PNG as RGBA8 (gray, RGB and palette images expanded).
+pub fn read_png(path: &Path) -> Result<starfruit_core::Frame> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut dec = png::Decoder::new(std::io::BufReader::new(file));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info()?;
+    let mut buf = vec![0; reader.output_buffer_size().context("PNG too large")?];
+    let info = reader.next_frame(&mut buf)?;
+    let px = (info.width * info.height) as usize;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf[..px * 4].to_vec(),
+        png::ColorType::Rgb => buf[..px * 3].chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
+        png::ColorType::GrayscaleAlpha => buf[..px * 2].chunks(2).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect(),
+        _ => buf[..px].iter().flat_map(|&g| [g, g, g, 255]).collect(),
+    };
+    Ok(starfruit_core::Frame { width: info.width, height: info.height, rgba })
+}
+
+/// Pixels whose RGB differ by more than `tolerance` in any channel (alpha ignored), of how many
+/// compared, and a picture of where (red). The comparison is on `want`'s grid: when the sizes
+/// differ, `got` is sampled at the nearest pixel centre (krom's reference pictures are the VI's
+/// 237 lines scaled to 240).
+pub fn compare(got: &starfruit_core::Frame, want: &starfruit_core::Frame, tolerance: u8) -> (usize, usize, starfruit_core::Frame) {
+    let scaled = compare_on(got, want, tolerance, true);
+    let direct = compare_on(got, want, tolerance, false);
+    if direct.0 <= scaled.0 { direct } else { scaled }
+}
+
+/// `compare` with `got` either scaled to `want`'s size or aligned top-left (pixels outside it
+/// count as different).
+fn compare_on(got: &starfruit_core::Frame, want: &starfruit_core::Frame, tolerance: u8, scale: bool) -> (usize, usize, starfruit_core::Frame) {
+    let (w, h) = (want.width, want.height);
+    let mut diff = starfruit_core::Frame { width: w, height: h, rgba: vec![0; (w * h * 4) as usize] };
+    let mut n = 0;
+    for y in 0..h {
+        let gy = if scale { (2 * y + 1) * got.height / (2 * h) } else { y };
+        for x in 0..w {
+            let gx = if scale { (2 * x + 1) * got.width / (2 * w) } else { x };
+            if gx >= got.width || gy >= got.height {
+                continue;
+            }
+            let p = &got.rgba[((gy * got.width + gx) * 4) as usize..][..4];
+            let q = &want.rgba[((y * w + x) * 4) as usize..][..4];
+            let d = &mut diff.rgba[((y * w + x) * 4) as usize..][..4];
+            if (0..3).any(|c| p[c].abs_diff(q[c]) > tolerance) {
+                n += 1;
+                d.copy_from_slice(&[255, 0, 0, 255]);
+            } else {
+                d.copy_from_slice(&[p[0] / 3, p[1] / 3, p[2] / 3, 255]);
+            }
+        }
+    }
+    (n, (w * h) as usize, diff)
+}
+
 /// Opens a cartridge image in any byte order, or from a `.zip`.
 pub fn open(path: &Path) -> Result<Cart> {
     let rom = read_image(path)?;

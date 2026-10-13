@@ -33,6 +33,15 @@ struct Args {
     /// With --trace: stop as soon as the pc (low 32 bits) enters LO-HI (hex, HI exclusive).
     #[arg(long, value_name = "LO-HI")]
     stop_pc: Option<String>,
+    /// Compare the final picture with this reference PNG (prints how many pixels differ).
+    #[arg(long, value_name = "PNG")]
+    reference: Option<PathBuf>,
+    /// With --reference: the per-channel difference allowed (default 0).
+    #[arg(long, default_value_t = 0)]
+    tolerance: u8,
+    /// With --reference: write where the pictures differ (red) as a PNG.
+    #[arg(long, value_name = "PNG")]
+    diff: Option<PathBuf>,
     /// Print the krom verdict (PASS/FAIL words on screen), with the fetched krom tree here.
     #[arg(long)]
     krom: Option<PathBuf>,
@@ -107,6 +116,14 @@ fn run() -> Result<bool> {
     println!("frame {} {}x{} {:016x} pc {:08x}", n64.frames, frame.width, frame.height, hash, n64.cpu.pc as u32);
     if let Some(k) = &args.krom {
         println!("verdict {:?}", starfruit_test::krom::Reader::new(k)?.verdict(&frame));
+    }
+    if let Some(r) = &args.reference {
+        let want = starfruit_test::read_png(r)?;
+        let (n, of, diff) = starfruit_test::compare(&frame, &want, args.tolerance);
+        println!("reference: {n} of {of} pixels differ ({}x{} against {}x{})", frame.width, frame.height, want.width, want.height);
+        if let Some(d) = &args.diff {
+            starfruit_test::write_png(&diff, d)?;
+        }
     }
     if let Some(p) = &args.png {
         starfruit_test::write_png(&frame, p)?;

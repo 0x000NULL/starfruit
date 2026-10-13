@@ -7,6 +7,7 @@
 //! halted), DP registers, ISViewer (the emulator log at 13FF0000h). The AI is inert.
 
 use crate::cart::Cart;
+use crate::rdp::Rdp;
 use crate::cpu::{Bus, BusError, Size};
 use crate::rdram::Rdram;
 
@@ -146,11 +147,28 @@ pub const SP_BROKE: u32 = 1 << 1;
 pub const SP_DMA_BUSY: u32 = 1 << 2;
 pub const SP_INTBREAK: u32 = 1 << 6;
 
+/// DPC_STATUS bits (n64brew "RDP Interface"; nemu64-test's RDP register tests).
+pub mod dpc {
+    pub const XBUS: u32 = 1 << 0;
+    pub const FREEZE: u32 = 1 << 1;
+    pub const FLUSH: u32 = 1 << 2;
+    pub const GCLK: u32 = 1 << 3;
+    pub const PIPE_BUSY: u32 = 1 << 5;
+    pub const CBUF_READY: u32 = 1 << 7;
+    pub const START_PENDING: u32 = 1 << 10;
+}
+
+/// The DP command interface. Transfers run to completion when started (the RDP is not timed).
 #[derive(Clone, Default)]
 #[cfg_attr(feature = "savestate", derive(serde::Serialize, serde::Deserialize))]
 pub struct Dp {
-    /// START, END, CURRENT, STATUS, CLOCK, BUFBUSY, PIPEBUSY, TMEM.
-    pub regs: [u32; 8],
+    pub start: u32,
+    pub end: u32,
+    pub current: u32,
+    /// XBUS, FREEZE, FLUSH, GCLK, PIPE_BUSY, START_PENDING as in DPC_STATUS.
+    pub status: u32,
+    /// DPC_CLOCK counts from this CPU cycle.
+    pub clock_base: u64,
 }
 
 /// ISViewer: 64 KB of cartridge-space RAM at 13FF0000h; a write to 13FF0014h flushes that many
@@ -169,6 +187,7 @@ pub struct System {
     pub ri: Ri,
     pub sp: Sp,
     pub dp: Dp,
+    pub rdp: Rdp,
     pub pif_ram: [u8; 64],
     pub isviewer: Vec<u8>,
     /// What the guest printed through ISViewer.
@@ -189,8 +208,6 @@ pub struct System {
     pub stall: u32,
 }
 
-/// Values of `System::warned`.
-const WARN_RDP: u32 = 1 << 1;
 
 impl System {
     pub fn new(cart: Cart, expansion_pak: bool) -> System {
@@ -205,6 +222,7 @@ impl System {
             ri: Ri::default(),
             sp: Sp::default(),
             dp: Dp::default(),
+            rdp: Rdp::new(if expansion_pak { 8 << 20 } else { 4 << 20 }),
             pif_ram: [0; 64],
             isviewer: vec![0; ISV_SIZE as usize],
             tty: String::new(),
@@ -367,7 +385,15 @@ impl System {
             }
             0x040 if addr & 0xF_0000 == 0x4_0000 => self.sp_read(off & 0x1F),
             0x040 if addr & 0xF_0000 == 0x8_0000 => self.sp.pc & 0xFFC,
-            0x041 => self.dp.regs[((off >> 2) & 7) as usize],
+            0x041 => match (off >> 2) & 7 {
+                0 => self.dp.start,
+                1 => self.dp.end,
+                2 => self.dp.current,
+                3 => self.dp.status | dpc::CBUF_READY,
+                // RCP clock cycles: 62.5 MHz against the CPU's 93.75.
+                4 => ((self.cycles - self.dp.clock_base) * 2 / 3) as u32 & 0xFF_FFFF,
+                _ => 0,
+            },
             0x043 => match off & 0xF {
                 0x0 => self.mi.mode & 0x3FF,
                 0x4 => MI_VERSION,
@@ -416,17 +442,26 @@ impl System {
                 self.sp.pc = v & 0xFFC;
                 self.sp.pc_written = true;
             }
-            0x041 => {
-                let i = ((off >> 2) & 7) as usize;
-                if i == 3 {
-                    // DPC_STATUS write: flag set/clear pairs (M2).
-                } else if i < 2 {
-                    self.dp.regs[i] = v & 0xFF_FFF8;
-                    if i == 1 && self.warned & WARN_RDP == 0 {
-                        self.warned |= WARN_RDP;
+            0x041 => match (off >> 2) & 7 {
+                0 => {
+                    // Ignored while a start is pending (nemu64-test's start-valid test).
+                    if self.dp.status & dpc::START_PENDING == 0 {
+                        self.dp.start = v & 0xFF_FFF8;
+                        self.dp.status |= dpc::START_PENDING;
                     }
                 }
-            }
+                1 => {
+                    self.dp.end = v & 0xFF_FFF8;
+                    if self.dp.status & dpc::START_PENDING != 0 {
+                        self.dp.current = self.dp.start;
+                        self.dp.status &= !dpc::START_PENDING;
+                    }
+                    self.dp.status |= dpc::PIPE_BUSY | dpc::GCLK;
+                    self.dp_run();
+                }
+                3 => self.dp_status(v),
+                _ => {}
+            },
             0x043 => match off & 0xF {
                 0x0 => {
                     let mut m = (self.mi.mode & !0x7F) | (v & 0x7F);
@@ -552,6 +587,47 @@ impl System {
             self.mi.intr &= !intr::SP;
         } else if v & (1 << 4) != 0 && v & (1 << 3) == 0 {
             self.mi.intr |= intr::SP;
+        }
+    }
+
+    fn dp_status(&mut self, v: u32) {
+        let s = &mut self.dp.status;
+        for (clr, set, bit) in [(0, 1, dpc::XBUS), (2, 3, dpc::FREEZE), (4, 5, dpc::FLUSH)] {
+            if v & (1 << clr) != 0 {
+                *s &= !bit;
+            }
+            if v & (1 << set) != 0 {
+                *s |= bit;
+            }
+        }
+        if v & (1 << 9) != 0 {
+            self.dp.clock_base = self.cycles;
+        }
+        if v & (1 << 2) != 0 {
+            self.dp_run();
+        }
+    }
+
+    /// Feeds the RDP the command words from CURRENT to END (RDRAM, or DMEM over the XBUS, which
+    /// wraps at 4 KB), unless frozen.
+    fn dp_run(&mut self) {
+        if self.dp.status & dpc::FREEZE != 0 {
+            return;
+        }
+        while self.dp.current < self.dp.end {
+            let a = self.dp.current;
+            let w = if self.dp.status & dpc::XBUS != 0 {
+                let a = (a & 0xFF8) as usize;
+                u64::from_be_bytes(self.sp.mem[a..a + 8].try_into().unwrap())
+            } else {
+                let a = (a & 0xFF_FFF8) as usize;
+                self.rdram.mem.get(a..a + 8).map_or(0, |b| u64::from_be_bytes(b.try_into().unwrap()))
+            };
+            self.dp.current += 8;
+            if self.rdp.push(w, &mut self.rdram.mem) {
+                self.dp.status &= !(dpc::PIPE_BUSY | dpc::GCLK);
+                self.raise(intr::DP);
+            }
         }
     }
 

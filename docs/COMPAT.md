@@ -38,10 +38,21 @@ VR4300's result for it is not modelled, so only DIV's 11 valid-operand records a
 - `DMAAlignment-SP-TO`, `DMAAlignment-SP-FROM`: the data rows pass. What fails are the register
   readbacks taken mid-transfer and a second DMA queued while the first is busy. SP DMA is
   instant here (M7).
-- `RSPXBUSRDP`: no verdict until the RDP fetches commands over the XBUS (M2's RDP step).
+- `RSPXBUSRDP`: display only (no PASS/FAIL). It draws its reference picture and is pinned
+  with the RDP goldens after review.
+
+**krom RDP** (display only): every ROM is compared with its reference PNG
+(`starfruit-test --reference`). The references are not hardware ground truth. Some are the
+VI's 237 lines scaled to 240, some are the framebuffer 1:1. Some come from older builds of the
+ROMs: Cycle1ShadeTriangle32BPP and SetPrimColor32BPP show a 16-bit fill colour the 32-bit
+ROMs do not draw, and the Rotate and Cube ROMs animate. TexturesMaskShiftMirror's hardware
+captures (krom's .jpg) differ from its PNGs. They are used to find structural errors.
+Pixel-exact agreement on colour steps (dither, blender rounding) is not a target. The goldens
+are pinned after a contact sheet is reviewed.
 
 **nemu64-test**
-- M2: the RDP (`RDP *`), and `RSP STATUS: start-valid`, which needs the RDP to freeze.
+- M2: none. Every RSP and RDP test passes, including the FilledTriangle coverage and scissor
+  tests and the DPC register tests.
 - M7: the VR4300 instruction and data caches are not modelled (the brief: "the cache ops as
   needed"; CACHE checks its alignment and privilege and is otherwise a no-op): `cache:`,
   `data cache:`, `icache:`, `CACHE`, `DCACHE:`, `ICACHE:`. The PI: misaligned and short DMA
@@ -62,7 +73,8 @@ VR4300's result for it is not modelled, so only DIV's 11 valid-operand records a
   Nintendo's 6101/6102/6103 IPL3s configure 8 MB with it.
 - **PIF:** no CIC challenge exchange yet (run command bit 02h, n64brew "PIF-NUS"): the 6105
   games use it after boot (M2).
-- **RCP:** the RSP runs microcode (M2: krom RSPTest and nemu64-test's RSP tests); the RDP is not drawn (M2); the AI is inert (M4); the PIF's
+- **RCP:** the RSP runs microcode (M2: krom RSPTest and nemu64-test's RSP tests); the RDP draws (M2: fill, copy, 1- and 2-cycle; Z;
+  coverage as far as SM64's antialiased edges need; LOD and the VI's AA filter are M7); the AI is inert (M4); the PIF's
   joybus answers controller 1 status/read only (M3/M5); VI timing is the line count of H/V_SYNC
   at each standard's VI clock, the picture the raw framebuffer window (scaler, filters and
   interlace are M7).

@@ -6,6 +6,7 @@
 pub mod boot;
 pub mod cart;
 pub mod cpu;
+pub mod rdp;
 pub mod rdram;
 pub mod rsp;
 pub mod system;
