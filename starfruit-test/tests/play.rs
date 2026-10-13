@@ -1,7 +1,8 @@
 //! M3's exit, on Super Mario 64 (runs when STARFRUIT_ROMS is set): the game plays from scripted
 //! input (`tests/input/`), its EEPROM save survives a restart, and a save state taken mid-play
-//! round-trips. `STARFRUIT_PLAY_OUT=<dir>` writes the frames it checks as PNGs there, for review
-//! (never into the repository: they are game pictures).
+//! round-trips. The frames it shows are pinned in tests/golden.toml `[play]` (reviewed
+//! from a contact sheet); `STARFRUIT_PLAY_OUT=<dir>` writes them as PNGs there, for
+//! review (never into the repository: they are game pictures).
 
 use starfruit_core::N64;
 use starfruit_test::input::{InputScript, run_with_input};
@@ -9,6 +10,24 @@ use starfruit_test::{frame_hash, open, repo_root, roms_dir, write_png};
 use std::path::{Path, PathBuf};
 
 const SM64: &str = "Super Mario 64 (USA).z64";
+
+/// The `[play]` pin of `<run>@<field>` (a `-loaded` run shares its run's pins).
+fn pin(run: &str, field: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(repo_root().join("tests/golden.toml")).unwrap();
+    let key = format!("\"{}@{field}\"", run.trim_end_matches("-loaded"));
+    let mut inside = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            inside = line == "[play]";
+        } else if inside
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == key
+        {
+            return Some(u64::from_str_radix(v.trim().trim_matches('"'), 16).unwrap());
+        }
+    }
+    None
+}
 
 fn script(name: &str) -> InputScript {
     InputScript::load(&repo_root().join("tests/input").join(name)).unwrap()
@@ -39,8 +58,10 @@ fn play(n: &mut N64, s: &InputScript, start: u32, end: u32, name: &str, shots: &
         }
     })
     .unwrap();
-    for (f, h) in &hashes {
+    for &(f, h) in &hashes {
         println!("{name} @{f}: {h:016x}");
+        let want = pin(name, f).unwrap_or_else(|| panic!("no [play] pin for {name}@{f}"));
+        assert_eq!(h, want, "{name}@{f}: frame {h:016x}, golden {want:016x}");
     }
     hashes
 }

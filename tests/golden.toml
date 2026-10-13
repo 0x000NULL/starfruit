@@ -160,3 +160,20 @@
 [titles]
 "Super Mario 64 (USA).z64@600" = "68f74224bde93178"
 "Legend of Zelda, The - Ocarina of Time (USA) (Rev 2).z64@1200" = "c1f0d03b3d90c673"
+
+# M3's exit run on Super Mario 64 (starfruit-test/tests/play.rs, scripts in tests/input/):
+# "<run>@<field>", reviewed from a contact sheet, 2026-10-13. sound: the file
+# select, Sound select and MONO chosen; restart / restart-stereo: the file select after a restart
+# with the saved chip / a blank run's chip; play: out of the pipe, running with the stick, the
+# jump (play-loaded, the state loaded at 3700, must match play).
+[play]
+"sound@760" = "57969a3b0e30f5f7"
+"sound@950" = "91810d7cc380df63"
+"sound@1150" = "f328bb6e2bbb8d7f"
+"restart@800" = "b75515dc598641ff"
+"restart-stereo@800" = "57969a3b0e30f5f7"
+"play@3600" = "c835ac757beae0f1"
+"play@3640" = "d7b279feeb88d9d7"
+"play@3700" = "d9053cd9fbd5c8c9"
+"play@3760" = "13c49380f8b02089"
+"play@3780" = "79a95f614c956f40"

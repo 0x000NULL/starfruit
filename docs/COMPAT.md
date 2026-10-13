@@ -163,3 +163,10 @@ The game probes the chip at boot, so the boot timing changes; field 600 shows th
 (PRESS START over Mario's head) at another point in the head's animation. Ocarina of Time's pin
 will move the same way when SRAM is wired up. The save chip is not part of a save state: it lives
 on disk, and loading a state keeps the live chip, so a state never rolls a save back.
+
+The PIF (fixed at M3, 120b3e5): a write setting bit 0 of PIF RAM's command byte only parses the
+joybus frame; every SI DMA read executes it (n64brew "PIF-NUS"). Until M3 the frame ran once, when
+written, so a game that writes its read-buttons frame once and then only reads (all of them) never
+saw its controller again. The M0-M2 gates could not show it: none of them fed input. The M3 exit
+run (`starfruit-test/tests/play.rs`, `[play]` pins) does: SM64's file select, its Sound option
+written to the EEPROM and read back after a restart, and Mario running with the stick.
