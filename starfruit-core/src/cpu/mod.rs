@@ -17,13 +17,9 @@
 
 pub mod cop0;
 pub mod disasm;
-pub mod gte;
 pub mod icache;
-#[cfg(test)]
-mod tests;
 
 use cop0::{Cop0, Exc};
-use gte::Gte;
 use icache::ICache;
 
 /// Register numbers by their MIPS ABI names.
@@ -110,7 +106,6 @@ pub struct Cpu {
     /// The load in flight: register (0 = none) and value; it lands after the next instruction.
     pub load: (u8, u32),
     pub cop0: Cop0,
-    pub gte: Gte,
     pub icache: ICache,
     /// FFFE0130h, the BIU/cache configuration register.
     pub bcc: u32,
@@ -148,7 +143,6 @@ impl Default for Cpu {
             branch_target: 0,
             load: (0, 0),
             cop0: Cop0::default(),
-            gte: Gte::default(),
             icache: ICache::default(),
             bcc: icache::BCC_DEFAULT,
             hilo_ready: 0,
@@ -593,7 +587,7 @@ impl Cpu {
         }
     }
 
-    fn lwc_swc<B: Bus>(&mut self, bus: &mut B, op: u32, addr: u32, rt: usize) {
+    fn lwc_swc<B: Bus>(&mut self, bus: &mut B, op: u32, addr: u32, _rt: usize) {
         let n = (op >> 26) & 3;
         let store = op & (1 << 29) != 0;
         // ps1-tests cpu/cop (hardware): SWC0 with CU0 clear raises CpU in kernel mode too.
@@ -601,11 +595,10 @@ impl Cpu {
             return self.raise(Exc::CpU(n));
         }
         if store {
-            let v = if n == 2 { self.gte.read_data(rt) } else { 0 };
+            let v = 0;
             self.do_store(bus, addr, v, Size::Word);
         } else {
             match self.load(bus, addr, Size::Word) {
-                Ok(v) if n == 2 => self.gte.write_data(rt, v),
                 Ok(_) => {}
                 Err(e) => {
                     self.cop0.badvaddr_on(e, addr);
@@ -643,18 +636,10 @@ impl Cpu {
         }
     }
 
-    fn cop2_op(&mut self, op: u32, rs: usize, rt: usize, rd: usize) {
+    fn cop2_op(&mut self, _op: u32, _rs: usize, _rt: usize, _rd: usize) {
+        // Fig's GTE is not copied: no COP2 is fitted (the VR4300 work replaces this).
         if !self.cop0.cop_usable(2) {
-            return self.raise(Exc::CpU(2));
-        }
-        match rs {
-            0x00 => self.delayed_load(rt, self.gte.read_data(rd)),
-            0x02 => self.delayed_load(rt, self.gte.read_control(rd)),
-            0x04 => self.gte.write_data(rd, self.r[rt]),
-            0x06 => self.gte.write_control(rd, self.r[rt]),
-            0x08 => self.branch(rt & 1 == 0, self.pc.wrapping_add(sext16(op & 0xFFFF) << 2)),
-            0x10..=0x1F => self.gte.command(op & 0x1FF_FFFF),
-            _ => self.raise(Exc::Ri),
+            self.raise(Exc::CpU(2));
         }
     }
 }

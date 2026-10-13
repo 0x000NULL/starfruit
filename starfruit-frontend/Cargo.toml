@@ -1,0 +1,18 @@
+[package]
+name = "starfruit-frontend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Starfruit, the desktop player for starfruit-core. M0: the headless runner only; the window, library and settings (on the fruit-basket crates at v0.6.0) arrive at M3."
+
+[[bin]]
+name = "starfruit"
+path = "src/main.rs"
+
+[dependencies]
+starfruit-core = { path = "../starfruit-core", features = ["savestate"] }
+starfruit-test = { path = "../starfruit-test" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }

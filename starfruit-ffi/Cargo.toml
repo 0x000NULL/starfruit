@@ -1,0 +1,14 @@
+[package]
+name = "starfruit-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Starfruit's C ABI for the Fruit Basket iOS and Android apps (CORE-ABI v1.4, prefix fb_starfruit_). An rlib: each app's one native library links it."
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+starfruit-core = { path = "../starfruit-core", features = ["savestate"] }

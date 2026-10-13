@@ -1,0 +1,17 @@
+[package]
+name = "starfruit-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Starfruit's Nintendo 64 emulator core: cartridge loader, HLE boot, VR4300, RSP, RDP, VI/AI/PI/SI/MI. No dependencies by default."
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+bincode = { version = "1.3", optional = true }
+
+[features]
+default = []
+# Save states via serde + bincode. Off by default so the core stays dependency-free.
+savestate = ["serde", "bincode"]

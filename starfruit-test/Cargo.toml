@@ -1,0 +1,21 @@
+[package]
+name = "starfruit-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Starfruit's headless harness for starfruit-core: load a cartridge, run N frames, hash and dump the picture, check test ROMs."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "starfruit-test"
+path = "src/main.rs"
+
+[dependencies]
+starfruit-core = { path = "../starfruit-core", features = ["savestate"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

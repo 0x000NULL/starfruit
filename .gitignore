@@ -1,3 +1,24 @@
 /target/
 /tools/
+/traces/
 .env
+__pycache__/
+# Cartridges and their saves are never committed (STARFRUIT_TESTS_DIR, STARFRUIT_ROMS)...
+*.z64
+*.n64
+*.v64
+*.N64
+*.zip
+*.eep
+*.sra
+*.fla
+*.mpk
+*.state
+# ...except Starfruit's own test ROMs (MIT), built by scripts/build-test-roms.*
+!tests/roms/bin/*.z64
+*.png
+!docs/**/*.png
+*.wav
+*.flac
+*.log
+/tests/roms/**/build/
