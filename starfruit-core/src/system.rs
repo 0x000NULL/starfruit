@@ -200,6 +200,9 @@ pub struct System {
     pub rdp: RdpUnit,
     #[cfg_attr(feature = "savestate", serde(with = "crate::byte_array"))]
     pub pif_ram: [u8; 64],
+    /// The joybus frame the PIF last parsed: each handshake's channel and the offset of its TX
+    /// byte in PIF RAM (`pif_commands`); every SI DMA read executes it (`joybus_execute`).
+    pub joybus: Vec<(u8, u8)>,
     pub isviewer: Vec<u8>,
     /// What the guest printed through ISViewer.
     pub tty: String,
@@ -243,6 +246,7 @@ impl System {
             dp: Dp::default(),
             rdp: RdpUnit::new(if expansion_pak { 8 << 20 } else { 4 << 20 }),
             pif_ram: [0; 64],
+            joybus: Vec::new(),
             isviewer: vec![0; ISV_SIZE as usize],
             tty: String::new(),
             cycles: 0,
@@ -805,11 +809,12 @@ impl System {
 
     // ---- SI and the PIF ------------------------------------------------------------------------
 
-    /// SI DMA: `to_rdram` (PIF_AD_RD64B) copies PIF RAM to RDRAM; otherwise RDRAM to PIF RAM,
-    /// then the PIF runs the joybus commands.
+    /// SI DMA: `to_rdram` (PIF_AD_RD64B) executes the parsed joybus frame, then copies PIF RAM
+    /// to RDRAM; otherwise RDRAM to PIF RAM, then the PIF acts on the command byte.
     fn si_dma(&mut self, to_rdram: bool) {
         let base = self.si.dram_addr;
         if to_rdram {
+            self.joybus_execute();
             for i in 0..64 {
                 let b = self.pif_ram[i];
                 self.dram_set(base + i as u32, b);
@@ -825,9 +830,11 @@ impl System {
         self.reschedule();
     }
 
-    /// The PIF's joybus pass over PIF RAM, when byte 63 bit 0 asks for one (n64brew "PIF-NUS",
-    /// "Joybus Protocol"). Channel 0 is a standard controller; 1-3 are empty; 4 is the cartridge's
-    /// EEPROM when it has one. Paks arrive at M5.
+    /// The PIF acting on the command byte (PIF RAM 3Fh) after a write (n64brew "PIF-NUS"): bit 1
+    /// is the CIC challenge, bit 0 a new joybus frame, which is parsed here (each handshake's
+    /// place recorded, nothing sent yet) and executed by every later SI DMA read
+    /// (`joybus_execute`), so a game writes its frame once and reads the controllers each field
+    /// with reads alone.
     fn pif_commands(&mut self) {
         if self.pif_ram[63] & 2 != 0 {
             // The CIC challenge: 15 bytes at 30h answered in place (cic6105.rs).
@@ -839,35 +846,53 @@ impl System {
         if self.pif_ram[63] & 1 == 0 {
             return;
         }
+        // Parsing: escape codes 00h (skip a channel), FDh (reset), FEh (end), FFh (nop); anything
+        // else is a handshake's TX byte (its top two bits are flags, read when it executes), then
+        // RX, then TX bytes out and RX bytes back. Five channels at most.
+        self.joybus.clear();
         let mut i = 0usize;
-        let mut channel = 0usize;
-        while i < 63 && channel < 6 {
-            let tx = self.pif_ram[i];
-            match tx {
+        let mut channel = 0u8;
+        while i < 63 && channel < 5 {
+            match self.pif_ram[i] {
                 0x00 => {
                     channel += 1;
                     i += 1;
-                    continue;
                 }
-                0xFD | 0xFF => {
-                    i += 1;
-                    continue;
-                }
+                0xFD | 0xFF => i += 1,
                 0xFE => break,
-                _ => {}
+                b => {
+                    let (tx, rx) = ((b & 0x3F) as usize, (self.pif_ram.get(i + 1).copied().unwrap_or(0) & 0x3F) as usize);
+                    if i + 2 + tx + rx > 64 {
+                        break;
+                    }
+                    self.joybus.push((channel, i as u8));
+                    i += 2 + tx + rx;
+                    channel += 1;
+                }
             }
-            let tx = (tx & 0x3F) as usize;
-            if i + 1 >= 63 {
-                break;
+        }
+        self.pif_ram[63] &= !1;
+    }
+
+    /// Executes the parsed joybus frame (an SI DMA read asked for PIF RAM): the handshakes run
+    /// from the last channel to the first, each from PIF RAM as it is now. A TX byte with bit 7
+    /// set is skipped and with bit 6 resets its device first; the RX byte's top bits are cleared,
+    /// then bit 7 set when no device answers. Channel 0 is a standard controller; 1-3 are empty;
+    /// 4 is the cartridge's EEPROM when it has one. Paks arrive at M5.
+    fn joybus_execute(&mut self) {
+        for k in (0..self.joybus.len()).rev() {
+            let (channel, at) = self.joybus[k];
+            let at = at as usize;
+            let txb = self.pif_ram[at];
+            if txb & 0x80 != 0 {
+                continue;
             }
-            let rx_at = i + 1;
-            let rx = (self.pif_ram[rx_at] & 0x3F) as usize;
-            let cmd_at = i + 2;
+            let rx_at = at + 1;
+            let (tx, rx) = ((txb & 0x3F) as usize, (self.pif_ram[rx_at] & 0x3F) as usize);
+            self.pif_ram[rx_at] &= 0x3F;
+            let cmd_at = at + 2;
             let resp_at = cmd_at + tx;
-            if resp_at + rx > 64 {
-                break;
-            }
-            let cmd = self.pif_ram.get(cmd_at).copied().unwrap_or(0);
+            let cmd = self.pif_ram[cmd_at];
             let reply: Option<Vec<u8>> = match (channel, cmd) {
                 (0, 0x00 | 0xFF) => Some(vec![0x05, 0x00, 0x02]),
                 (0, 0x01) => {
@@ -884,12 +909,12 @@ impl System {
                 (4, 0x04 | 0x05) if self.save_type != SaveType::None => {
                     let blocks = self.save.len() / 8;
                     let block = self.pif_ram.get(cmd_at + 1).copied().unwrap_or(0) as usize % blocks;
-                    let at = block * 8;
+                    let a = block * 8;
                     if cmd == 0x04 {
-                        Some(self.save[at..at + 8].to_vec())
+                        Some(self.save[a..a + 8].to_vec())
                     } else {
-                        for k in 0..8 {
-                            self.save[at + k] = self.pif_ram.get(cmd_at + 2 + k).copied().unwrap_or(0);
+                        for j in 0..8 {
+                            self.save[a + j] = self.pif_ram.get(cmd_at + 2 + j).copied().unwrap_or(0);
                         }
                         self.save_dirty = true;
                         Some(vec![0x00])
@@ -899,17 +924,14 @@ impl System {
             };
             match reply {
                 Some(r) => {
-                    for (k, b) in r.iter().take(rx).enumerate() {
-                        self.pif_ram[resp_at + k] = *b;
+                    for (j, b) in r.iter().take(rx).enumerate() {
+                        self.pif_ram[resp_at + j] = *b;
                     }
                 }
                 // No device: the receive byte's bit 7 flags it.
                 None => self.pif_ram[rx_at] |= 0x80,
             }
-            i = resp_at + rx;
-            channel += 1;
         }
-        self.pif_ram[63] &= !1;
     }
 }
 
@@ -1058,6 +1080,7 @@ mod tests {
         sys.pif_ram[at] = 0xFE;
         sys.pif_ram[63] = 1;
         sys.pif_commands();
+        sys.joybus_execute();
         assert_eq!(sys.pif_ram[5] & 0x80, 0, "no device on channel 4");
         sys.pif_ram[6 + cmd.len()..6 + cmd.len() + rx].to_vec()
     }
@@ -1089,6 +1112,34 @@ mod tests {
         sys.pif_ram[10] = 0xFE;
         sys.pif_ram[63] = 1;
         sys.pif_commands();
+        sys.joybus_execute();
         assert_ne!(sys.pif_ram[5] & 0x80, 0);
+    }
+
+    /// A frame written once runs again on every read (n64brew "PIF-NUS": parsing on the command
+    /// byte, execution on each SI DMA read), with the controller as it is at the read.
+    #[test]
+    fn a_joybus_frame_runs_on_every_read() {
+        let mut sys = system(b"ZZ");
+        // channel 0: read buttons (01h, 4 bytes back), then the end of the frame
+        sys.pif_ram = [0; 64];
+        sys.pif_ram[0..8].copy_from_slice(&[0xFF, 0x01, 0x04, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]);
+        sys.pif_ram[8] = 0xFE;
+        sys.pif_ram[63] = 1;
+        sys.pif_commands();
+        assert_eq!(sys.pif_ram[63], 0, "parsed");
+        assert_eq!(&sys.pif_ram[4..8], &[0xFF; 4], "parsing sends nothing");
+        sys.pad = 0x1000;
+        sys.stick = (10, -5);
+        sys.joybus_execute();
+        assert_eq!(&sys.pif_ram[4..8], &[0x10, 0x00, 10, 0xFB]);
+        sys.pad = 0x8000;
+        sys.joybus_execute();
+        assert_eq!(&sys.pif_ram[4..6], &[0x80, 0x00], "the same frame, read again");
+        // the skip bit leaves the receive space alone
+        sys.pif_ram[1] |= 0x80;
+        sys.pad = 0;
+        sys.joybus_execute();
+        assert_eq!(&sys.pif_ram[4..6], &[0x80, 0x00]);
     }
 }
