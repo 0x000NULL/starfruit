@@ -5,10 +5,9 @@
 //! in one line, as the siblings' benches do: `bench <title> fields=N fps=F speed=Sx worst=Wms
 //! worst60=Wms p50=Wms p90=Wms p99=Wms p999=Wms misses_q1=M misses_q2=M misses_q3=M
 //! slack_q2=Sms hash=H` (worst60 and the percentiles over fields 61..N; the VI picture is taken
-//! every field, as when playing). The misses are the frame-queue gate (2026-10-13): a
-//! 59.94 Hz presenter that lets emulation run Q fields ahead, so field i (from 0) is due at
-//! (i + Q) x 16.683 ms after emulation begins and misses if it finishes later; slack_q2 is the
-//! smallest margin at Q = 2 (negative on a miss). Exit status: 0 ok, 2 error.
+//! every field, as when playing). The misses are the frame-queue gate (2026-10-13),
+//! simulated from the measured field costs (`queue`): a 59.94 Hz presenter with Q fields of lead.
+//! Exit status: 0 ok, 2 error.
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
@@ -93,14 +92,14 @@ fn bench(cli: &Cli) -> Result<()> {
     let t0 = std::time::Instant::now();
     let mut last = t0;
     let mut frame = n64.frame();
-    // When each field finished, in seconds since emulation began (the frame-queue deadlines).
-    let mut finished = Vec::with_capacity(fields as usize);
+    // What each field cost, in seconds (the frame-queue simulation).
+    let mut costs = Vec::with_capacity(fields as usize);
     for f in 1..=fields {
         n64.run_frame();
         frame = n64.frame();
         let now = std::time::Instant::now();
-        finished.push((now - t0).as_secs_f64());
         let dt = (now - last).as_secs_f64();
+        costs.push(dt);
         worst = worst.max(dt);
         if f > 60 {
             worst60 = worst60.max(dt);
@@ -117,11 +116,8 @@ fn bench(cli: &Cli) -> Result<()> {
         let i = ((steady.len() as f64 * p).ceil() as usize).clamp(1, steady.len()) - 1;
         steady[i] * 1000.0
     };
-    // Field i (from 0) is due at (i + q) presenter periods (59.94 Hz) after emulation began.
-    const PERIOD: f64 = 1001.0 / 60_000.0;
-    let slack = |q: usize, i: usize, t: f64| (i + q) as f64 * PERIOD - t;
-    let misses = |q: usize| finished.iter().enumerate().filter(|&(i, &t)| slack(q, i, t) < 0.0).count();
-    let slack_q2 = finished.iter().enumerate().map(|(i, &t)| slack(2, i, t)).fold(f64::INFINITY, f64::min);
+    let misses = |q: usize| queue(&costs, q).0;
+    let slack_q2 = queue(&costs, 2).1;
     let title = rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     println!(
         "bench {title:?} fields={fields} fps={:.1} speed={:.2}x worst={:.2}ms worst60={:.2}ms p50={:.2}ms p90={:.2}ms p99={:.2}ms p999={:.2}ms misses_q1={} misses_q2={} misses_q3={} slack_q2={:.2}ms hash={:016x}",
@@ -140,4 +136,44 @@ fn bench(cli: &Cli) -> Result<()> {
         starfruit_test::frame_hash(&frame)
     );
     Ok(())
+}
+
+/// The presenter's period: 59.94 Hz.
+const PERIOD: f64 = 1001.0 / 60_000.0;
+
+/// The frame-queue gate (2026-10-13; the capped recurrence), from what each
+/// field cost to emulate (seconds): a presenter shows field i (from 0) at P_i = (i + q) x PERIOD,
+/// and emulation may start field i only once field i - q has been shown, so it never banks more
+/// than q fields: start_i = max(finish_(i-1), i x PERIOD), finish_i = start_i + cost_i, the first
+/// field starting at 0. Returns the misses (finish_i > P_i) and the smallest slack P_i - finish_i.
+fn queue(costs: &[f64], q: usize) -> (usize, f64) {
+    let (mut finish, mut misses, mut slack) = (0f64, 0, f64::INFINITY);
+    for (i, &c) in costs.iter().enumerate() {
+        finish = finish.max(i as f64 * PERIOD) + c;
+        let due = (i + q) as f64 * PERIOD;
+        misses += (finish > due) as usize;
+        slack = slack.min(due - finish);
+    }
+    (misses, slack)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_banks_at_most_q_fields() {
+        // A long run of light fields cannot pay for a 50 ms field at Q = 2: at most 2 x 16.68 ms
+        // can be banked, and the heavy field needs more than that beyond its own period.
+        let mut costs = vec![0.001; 1000];
+        costs.push(0.050);
+        assert_eq!(queue(&costs, 2).0, 1);
+        assert_eq!(queue(&costs, 3).0, 0);
+        // Steady fields within the period never miss, and the slack is q periods less the cost.
+        let (m, s) = queue(&[0.010; 100], 2);
+        assert_eq!(m, 0);
+        assert!((s - (2.0 * PERIOD - 0.010)).abs() < 1e-9);
+        // A field over the period with no lead misses.
+        assert_eq!(queue(&[0.010, 0.020, 0.010], 1).0, 1);
+    }
 }

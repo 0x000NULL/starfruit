@@ -5,8 +5,10 @@
 # deterministic, so the hash is the same on every machine).
 #
 # The gate is the frame queue (2026-10-13: N64 fields are lumpy, so the app runs emulation
-# up to 2 fields ahead of a 59.94 Hz display): field i (from 0) is due (i + 2) x 16.683 ms after
-# emulation begins, and a field that finishes later is a miss. Pass, per row, on the better of
+# up to 2 fields ahead of a 59.94 Hz display), simulated from the measured field costs: field i
+# (from 0) is shown at (i + 2) x 16.683 ms and may start only once field i - 2 has been shown, so
+# at most 2 fields are banked; a field that finishes after it is shown is a miss (`queue` in
+# starfruit-frontend/src/main.rs, which has a unit test). Pass, per row, on the better of
 # its two runs (fewer misses, then more fps): misses_q2 = 0 and fps >= 59.94. The Q = 1 and 3
 # counts, slack_q2 (the smallest margin at Q = 2), p50/p90/p99 and worst are reported, not gated.
 #

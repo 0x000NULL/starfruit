@@ -22,8 +22,10 @@ ahead** of display, and present finished frames from a queue at the display's ra
 - Input is read when a field starts emulating, so the queue adds about 1-2 fields of input lag.
   Offer a setting to turn the queue off (depth 0) for the lowest latency on fast devices.
 
-The speed gate measures exactly this (`scripts/bench-m8.sh`): a field i (from 0) must finish by
-(i + 2) x 16.683 ms after emulation begins, with zero misses on each exit title. The desktop
+The speed gate measures exactly this (`scripts/bench-m8.sh`), from the measured field costs: field
+i (from 0) is shown at (i + 2) x 16.683 ms, may start only once field i - 2 has been shown, and
+must be finished when it is shown, with zero misses on each exit title. The margin is a few ms
+on Ocarina of Time, so a depth below 2 drops frames there. The desktop
 frontend implements the queue at M3 and is the reference for the apps.
 
 No ABI change is needed: the queue lives entirely in the host, around the existing run-a-frame
