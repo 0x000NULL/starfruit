@@ -89,7 +89,7 @@ impl Rdp {
     /// The texel at integer TMEM coordinates, as RGBA8 (YUV: Y in alpha, U and V in R and G).
     pub(super) fn texel(&self, tile: &Tile, s: i32, t: i32) -> [i32; 4] {
         let (s, t) = (s as u32, t as u32);
-        let row = tile.addr * 8 + t * tile.line * 8;
+        let row = (tile.addr * 8).wrapping_add(t.wrapping_mul(tile.line * 8));
         let swap = (t & 1) * 4;
         match tile.size {
             0 => {
@@ -147,7 +147,7 @@ impl Rdp {
     /// The raw texel copy mode writes: 16 bits (through the palette when TLUT is on), or a byte.
     pub(super) fn texel_raw(&self, tile: &Tile, s: i32, t: i32, bytes: u32) -> u32 {
         let (s, t) = (s as u32, t as u32);
-        let row = tile.addr * 8 + t * tile.line * 8;
+        let row = (tile.addr * 8).wrapping_add(t.wrapping_mul(tile.line * 8));
         let swap = (t & 1) * 4;
         let index = match tile.size {
             0 => {
