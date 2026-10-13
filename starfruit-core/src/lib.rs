@@ -99,17 +99,7 @@ impl N64 {
             }
             self.sys.cycles += n;
         } else {
-            let (irq, event) = (self.sys.irq(), self.sys.next_event());
-            let mut i = 0;
-            while i < n {
-                i += 1;
-                self.sys.cycles += 1;
-                self.rsp.run(&mut self.sys, 1);
-                if self.sys.irq() != irq || self.sys.next_event() != event || self.sys.sp.status & SP_HALTED != 0 {
-                    break;
-                }
-            }
-            n = i;
+            n = self.rsp.run_idle(&mut self.sys, n);
             if n == 0 {
                 return false;
             }

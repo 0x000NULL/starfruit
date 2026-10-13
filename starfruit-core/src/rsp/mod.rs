@@ -193,6 +193,37 @@ impl Rsp {
         }
     }
 
+    /// While the CPU idles (`N64::idle`): up to `cycles` CPU cycles, each advancing the clock and
+    /// then running the RSP as `run(sys, 1)` would, stopping after the cycle in which the RSP
+    /// halts or changes the interrupt line or the next timed event. The caller has checked that
+    /// no event falls inside. Returns the cycles run.
+    pub fn run_idle(&mut self, sys: &mut System, cycles: u64) -> u64 {
+        use crate::cpu::Bus;
+        if std::mem::take(&mut sys.sp.pc_written) {
+            self.branch = None;
+        }
+        let (irq, event) = (sys.irq(), sys.next_event());
+        let mut i = 0;
+        while i < cycles {
+            i += 1;
+            sys.cycles += 1;
+            // At most one RSP instruction per CPU cycle: the debt is below 3 after each.
+            self.debt += 2;
+            if self.debt >= 3 {
+                self.debt -= 3;
+                self.step(sys);
+                if sys.sp.status & SP_HALTED != 0 {
+                    self.debt = 0;
+                    break;
+                }
+                if sys.irq() != irq || sys.next_event() != event {
+                    break;
+                }
+            }
+        }
+        i
+    }
+
     /// Decodes IMEM again after a write into it.
     #[cold]
     fn predecode(&mut self, sys: &mut System) {
