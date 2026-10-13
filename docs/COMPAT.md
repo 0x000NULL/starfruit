@@ -50,6 +50,39 @@ captures (krom's .jpg) differ from its PNGs. They are used to find structural er
 Pixel-exact agreement on colour steps (dither, blender rounding) is not a target. The goldens
 are pinned after a contact sheet is reviewed.
 
+Every ROM's 60-field frame is pinned in `tests/golden.toml` `[krom_rdp]` (gate:
+`starfruit-test/tests/krom_rdp.rs`), reviewed 2026-10-13. How each differs from its reference:
+
+- **match** (19) and **near-exact** (3): no difference, or a handful of pixels.
+- **237→240 scaling**: only the rows the reference's scaling duplicates or shifts (fill lines,
+  rectangles and triangles, Z-buffer fills, RDPTestCPU/RSP, RSPXBUSRDP, CombinerLongTailConstants).
+- **colour rounding**: dither and blender steps of one or two levels, plus edge rows
+  (the RGBA16/32, YUV16, TLUT RGBA and TLUT IA8 textures, the shade triangles, TextureCoordinates*,
+  CopyTextureTriangle*). AlphaCompare and CombinerOverflow use the noise input and differ where the
+  random values differ.
+- **animation**: Rotate* and Cube* draw a moving picture, so the frame depends on the field.
+- **stale reference**: Cycle1ShadeTriangle32BPP and SetPrimColor32BPP (a 16-bit fill colour the
+  32-bit ROMs do not draw), RDPModeInput (draws only after controller input), TEXRECT_Palette
+  (made on an emulator, per its source comment), TexturesMaskCMShiftT*_3/_4 (krom's hardware
+  .jpg captures disagree with the PNGs).
+- **reference premultiplies I/IA texels** (Cycle1Texture{Rectangle,Triangle}{16,32}BPP
+  I4B/I8B/IA4B/IA8B/IA16B and the four TLUTIA4B ROMs, checked 2026-10-13). These ROMs combine
+  colour as (1−0)·TEX0+0 and alpha as TEX0·LOD_FRACTION, then force-blend over the yellow fill as
+  pixel·a + memory·(1−a). Our weights and the reference's agree on every pixel (memory's share is
+  the same), but the reference's pixel colour is I·A/255 where ours is I: I=A=88h draws 72 in
+  the reference and 136 in ours before blending, and I=A=EEh draws 220 against 238. The TLUT IA4
+  ROMs' palette entries have A=FFh and their references draw roughly I²/255 (240→227, 160→104,
+  128→70), within about 6 levels. libdragon's `tests/test_rdpq_tex.c` runs on hardware with a TEX0
+  combiner and expects RGB = the expanded intensity for I4, IA4, I8, IA8 and IA16, not I·A, so
+  the texel colour is not multiplied by its alpha. The reference applies alpha a second time
+  between the texel and the blender. The expansions match that test: I4 by nibble replication,
+  IA4's 3-bit I as (i<<5)|(i<<2)|(i>>1), IA8's high nibble replicated, IA16's high byte. TLUT
+  type IA reads each palette entry as I in the high byte and A in the low byte (n64brew "Texture
+  formats"). Pinned as our output.
+- **other / M7**: LoadTLUT_* with non-standard sizes (a load-TLUT addressing quirk),
+  InternalPalette (the VI's 160→320 horizontal scaler), RDPTex0And1 (the TEX0/TEX1 pipeline
+  hazards), AlphaCoverage (coverage corner cases).
+
 **Antialiasing with Z** (raster.rs): an antialiased edge pixel blends with memory only when its
 depth is within dz of the depth in memory, which is the shared edge of two adjacent triangles of
 one surface. A surface in front replaces the pixel, and its own coverage replaces memory's.
@@ -93,9 +126,14 @@ hands over to the game; nothing renders before the RSP and RDP (M2).
 
 | Title | CIC (IPL3 CRC) | Save | Status |
 |---|---|---|---|
-| Super Mario 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | boots |
-| The Legend of Zelda: Ocarina of Time (USA) (Rev 2) | 6105 (98BC2C86h) | SRAM | boots (once the boot HLE set t1-t3 and ra, M2) |
+| Super Mario 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | title screen, pinned @600 fields (M2) |
+| The Legend of Zelda: Ocarina of Time (USA) (Rev 2) | 6105 (98BC2C86h) | SRAM | title screen, pinned @1200 fields (M2: the 6105 challenge) |
 | Mario Kart 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K, Controller Pak | boots |
 | GoldenEye 007 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | boots |
 | Star Fox 64 (USA) (Rev 1) | 6101 (6170A4A1h) | EEPROM 4K, Rumble Pak | boots |
 | Paper Mario (USA) | 6103 (0B050EE0h) | FlashRAM | boots |
+
+The M2 title pins (`tests/golden.toml` `[titles]`, gate `starfruit-test/tests/titles.rs`, run
+when `STARFRUIT_ROMS` is set) were reviewed from a contact sheet on 2026-10-13. Known
+differences, both M7: specks on Mario's cheeks on SM64's title (edge coverage and the VI's AA
+filter), and a yellow dash on Ocarina of Time's title.
