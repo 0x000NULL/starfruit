@@ -93,6 +93,9 @@ pub struct Cli {
     /// Headless: write the picture of the last field as a PNG at its native size.
     #[arg(long, value_name = "PNG")]
     pub dump: Option<PathBuf>,
+    /// Headless: write the sound as the player plays it (16-bit stereo at `AUDIO_RATE`) as a WAV.
+    #[arg(long, value_name = "WAV")]
+    pub audio_out: Option<PathBuf>,
     /// Headless / bench: an input script (`[[press]]` tables, see `input_script`).
     #[arg(long, value_name = "TOML")]
     pub input: Option<PathBuf>,
@@ -152,10 +155,11 @@ mod tests {
 
     #[test]
     fn headless_command_line_parses() {
-        let c = Cli::parse_from(["starfruit", "--headless", "--frames", "60", "--dump", "out.png", "game.z64"]);
+        let c = Cli::parse_from(["starfruit", "--headless", "--frames", "60", "--dump", "out.png", "--audio-out", "out.wav", "game.z64"]);
         assert!(c.headless);
         assert_eq!(c.frames, 60);
         assert_eq!(c.dump, Some(PathBuf::from("out.png")));
+        assert_eq!(c.audio_out, Some(PathBuf::from("out.wav")));
         assert_eq!(c.rom, Some(PathBuf::from("game.z64")));
         let c = Cli::parse_from(["starfruit", "--bench", "1200", "--serial", "game.z64"]);
         assert_eq!((c.bench, c.serial, c.headless), (Some(1200), true, false));

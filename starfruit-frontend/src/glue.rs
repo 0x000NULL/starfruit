@@ -154,6 +154,12 @@ impl Console {
         self.sound.run(&self.played, rate, secs, crate::config::AUDIO_RATE as f64, &mut self.audio);
     }
 
+    /// Output frames the sound repeated because the AI had nothing queued (before a game starts
+    /// its audio, or while it stops the AI), and AI frames dropped because too many were queued.
+    pub fn sound_gaps(&self) -> (u64, u64) {
+        (self.sound.dry, self.sound.dropped)
+    }
+
     /// The sound starts over with the machine (a reset, a state load).
     fn restart_sound(&mut self) {
         self.sound.clear();

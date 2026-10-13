@@ -149,6 +149,12 @@ the remainder carried. AI_LENGTH reads the bytes still to play, interpolated fro
 The delayed-carry bug is kept: when a buffer ends on an 8 KiB boundary, the next buffer is read
 2000h further on (games align their buffers to avoid it). BITRATE is stored and has no effect.
 
+SM64 queues one buffer a field, sized to the field (528-560 frames at 32006 Hz), with nothing
+pending, and leaves the AI idle for a few fields at scene changes (fields 884-887 of
+`sm64-play.toml`, file select into Peach's letter): the frontend holds the last sample there.
+The game queues nothing in those fields. The AI is enabled and has no buffer, so the gap comes
+from the game and not from the model.
+
 libdragon logs its own estimate of the rate (31995 Hz for 32000 asked), not the rate the DAC runs
 at (48681812 / 1521 = 32006.45 Hz); the gate checks DACRATE and the divisor, and the log only
 loosely.

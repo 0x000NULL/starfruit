@@ -10,8 +10,9 @@
 //! `pixels` (BGR555 and the brand marks), `debug_ui` (hotkeys, register dump, screenshots, title
 //! bar), `config` (CLI + constants).
 //!
-//! `--headless --frames N [--input s.toml] [--dump out.png] [--serial] <rom>` runs without a
-//! window and prints the frame hash and the speed; `--bench N [--input s.toml] <rom>` measures
+//! `--headless --frames N [--input s.toml] [--dump out.png] [--audio-out out.wav] [--serial] <rom>`
+//! runs without a window and prints the frame hash and the speed (`--audio-out`: the sound as the
+//! player plays it, through `glue::Console`, 16-bit stereo at `config::AUDIO_RATE`); `--bench N [--input s.toml] <rom>` measures
 //! the core's speed in one line: `bench <title> fields=N fps=F speed=Sx worst=Wms worst60=Wms
 //! p50=Wms p90=Wms p99=Wms p999=Wms misses_q1=M misses_q2=M misses_q3=M slack_q2=Sms hash=H`
 //! (worst60 and the percentiles over fields 61..N; the VI picture is taken every field, as when
@@ -108,7 +109,28 @@ fn headless(cli: &Cli) -> Result<()> {
     let mut n64 = starfruit_core::N64::new(starfruit_test::open(rom)?, true);
     n64.set_serial_rdp(cli.serial);
     let script = input_script(cli)?;
-    starfruit_test::input::run_with_input(&mut n64, &script, 0, cli.frames, |_, _| {})?;
+    if let Some(wav) = &cli.audio_out {
+        // The frontend's path: each field's sound resampled to AUDIO_RATE, as the player gets it.
+        let mut c = glue::Console::new(n64, rom);
+        let mut sound = Vec::new();
+        for f in 0..cli.frames {
+            let (buttons, stick) = script.input(f)?;
+            c.set_input(buttons, stick);
+            c.run_frame();
+            c.drain_audio(&mut sound);
+        }
+        write_wav(wav, &sound, config::AUDIO_RATE)?;
+        let (dry, dropped) = c.sound_gaps();
+        println!(
+            "{} sound frames ({:.2} s) to {}; {dry} held while the AI was idle, {dropped} dropped",
+            sound.len(),
+            sound.len() as f64 / config::AUDIO_RATE as f64,
+            wav.display()
+        );
+        n64 = c.n64;
+    } else {
+        starfruit_test::input::run_with_input(&mut n64, &script, 0, cli.frames, |_, _| {})?;
+    }
     let secs = start.elapsed().as_secs_f64();
     let frame = n64.frame();
     println!("{} frames, {}x{}, hash {:016x}", n64.frames, frame.width, frame.height, starfruit_test::frame_hash(&frame));
@@ -124,6 +146,29 @@ fn headless(cli: &Cli) -> Result<()> {
         starfruit_test::write_png(&frame, p)?;
     }
     Ok(())
+}
+
+/// Writes 16-bit stereo PCM `frames` at `rate` Hz as a WAV file.
+fn write_wav(path: &std::path::Path, frames: &[[i16; 2]], rate: u32) -> Result<()> {
+    let data = (frames.len() * 4) as u32;
+    let mut b = Vec::with_capacity(44 + data as usize);
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    b.extend_from_slice(&2u16.to_le_bytes()); // channels
+    b.extend_from_slice(&rate.to_le_bytes());
+    b.extend_from_slice(&(rate * 4).to_le_bytes()); // bytes a second
+    b.extend_from_slice(&4u16.to_le_bytes()); // bytes a frame
+    b.extend_from_slice(&16u16.to_le_bytes()); // bits a sample
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data.to_le_bytes());
+    for f in frames {
+        b.extend_from_slice(&f[0].to_le_bytes());
+        b.extend_from_slice(&f[1].to_le_bytes());
+    }
+    std::fs::write(path, b).map_err(|e| anyhow!("{}: {e}", path.display()))
 }
 
 /// `--bench N`: N fields unpaced, the picture taken every field, then one line: title, fields,
