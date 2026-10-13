@@ -351,7 +351,9 @@ impl RdpUnit {
             0x34 => {
                 let (s0, t0, s1, t1) = (sl >> 2, tl >> 2, sh >> 2, th >> 2);
                 (s1 >= s0 && t1 >= t0).then(|| {
-                    let at = |t: i32, s: i32| img.addr.wrapping_add(((t as u32).wrapping_mul(img.width).wrapping_add(s as u32)).wrapping_mul(bits) / 8);
+                    let at = |t: i32, s: i32| {
+                        img.addr.wrapping_add(((t as u32).wrapping_mul(img.width).wrapping_add(s as u32)).wrapping_mul(bits) / 8)
+                    };
                     // Up to four bytes past the last texel's start (32-bit texels, YUV pairs).
                     (at(t0, s0), at(t1, s1).wrapping_add(4 + bits / 8))
                 })

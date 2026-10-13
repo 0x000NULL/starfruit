@@ -471,7 +471,17 @@ impl Fpu {
                 if matches!(funct, 8..=15 | 36 | 37) {
                     return self.finish(EX_E);
                 }
-                return self.invalid(if funct == 32 { Fmt::S } else if funct == 33 { Fmt::D } else { fmt }, fd, fr);
+                return self.invalid(
+                    if funct == 32 {
+                        Fmt::S
+                    } else if funct == 33 {
+                        Fmt::D
+                    } else {
+                        fmt
+                    },
+                    fd,
+                    fr,
+                );
             }
         }
         let rm = self.rm();

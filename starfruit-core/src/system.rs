@@ -11,6 +11,7 @@ use crate::cic6105;
 use crate::cpu::{Bus, BusError, Size};
 use crate::rdp::unit::RdpUnit;
 use crate::rdram::Rdram;
+use crate::savedb::{self, SaveType};
 
 /// The CPU clock (PClock), Hz.
 pub const CPU_HZ: u64 = 93_750_000;
@@ -212,6 +213,15 @@ pub struct System {
     /// C-L C-R from bit 15), and its stick.
     pub pad: u16,
     pub stick: (i8, i8),
+    /// The cartridge's save chip (`savedb`) and its contents; `save_dirty` is set by every write
+    /// (the frontend flushes it to disk). Not part of a save state: the chip lives on disk, and
+    /// loading a state keeps it as it is.
+    #[cfg_attr(feature = "savestate", serde(skip, default = "SaveType::none"))]
+    pub save_type: SaveType,
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    pub save: Vec<u8>,
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    pub save_dirty: bool,
     /// Warned once each about hardware not yet emulated.
     pub warned: u32,
     /// PClocks the CPU's accesses stalled it since it last asked.
@@ -240,9 +250,15 @@ impl System {
             frame_done: false,
             pad: 0,
             stick: (0, 0),
+            save_type: SaveType::None,
+            save: Vec::new(),
+            save_dirty: false,
             warned: 0,
             stall: 0,
         };
+        s.save_type = savedb::lookup(s.cart.header.unique);
+        // A blank chip reads as erased (FFh); the frontend loads the game's saved bytes over it.
+        s.save = vec![0xFF; s.save_type.size()];
         s.advance_line();
         s.reschedule();
         s
@@ -810,8 +826,8 @@ impl System {
     }
 
     /// The PIF's joybus pass over PIF RAM, when byte 63 bit 0 asks for one (n64brew "PIF-NUS",
-    /// "Joybus Protocol"). Channel 0 is a standard controller; 1-3 are empty. EEPROM and paks
-    /// arrive at M3/M5.
+    /// "Joybus Protocol"). Channel 0 is a standard controller; 1-3 are empty; 4 is the cartridge's
+    /// EEPROM when it has one. Paks arrive at M5.
     fn pif_commands(&mut self) {
         if self.pif_ram[63] & 2 != 0 {
             // The CIC challenge: 15 bytes at 30h answered in place (cic6105.rs).
@@ -857,6 +873,27 @@ impl System {
                 (0, 0x01) => {
                     let p = self.pad.to_be_bytes();
                     Some(vec![p[0], p[1], self.stick.0 as u8, self.stick.1 as u8])
+                }
+                // Channel 4, the cartridge's EEPROM (n64brew "Joybus Protocol"): Info gives 0080h
+                // (4 Kbit) or 00C0h (16 Kbit) and a status byte (bit 7: write in progress; writes
+                // complete at once here); 04h reads an 8-byte block, 05h writes one and replies
+                // 00h. A 4 Kbit chip ignores the block number's top two bits.
+                (4, 0x00 | 0xFF) if self.save_type != SaveType::None => {
+                    Some(vec![0x00, if self.save_type == SaveType::Eeprom16k { 0xC0 } else { 0x80 }, 0x00])
+                }
+                (4, 0x04 | 0x05) if self.save_type != SaveType::None => {
+                    let blocks = self.save.len() / 8;
+                    let block = self.pif_ram.get(cmd_at + 1).copied().unwrap_or(0) as usize % blocks;
+                    let at = block * 8;
+                    if cmd == 0x04 {
+                        Some(self.save[at..at + 8].to_vec())
+                    } else {
+                        for k in 0..8 {
+                            self.save[at + k] = self.pif_ram.get(cmd_at + 2 + k).copied().unwrap_or(0);
+                        }
+                        self.save_dirty = true;
+                        Some(vec![0x00])
+                    }
                 }
                 _ => None,
             };
@@ -994,5 +1031,64 @@ impl Drop for System {
     /// The RDP worker writes RDRAM: it stops before RDRAM is freed.
     fn drop(&mut self) {
         self.rdp.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cartridge whose header's unique code is `unique`.
+    fn system(unique: &[u8; 2]) -> System {
+        let mut rom = vec![0u8; 0x2000];
+        rom[0] = 0x80;
+        rom[0x3C..0x3E].copy_from_slice(unique);
+        rom[0x3E] = b'E';
+        System::new(Cart::new(rom).unwrap(), true)
+    }
+
+    /// Runs one joybus command on channel 4 (four skipped channels first) and returns its reply.
+    fn eeprom(sys: &mut System, cmd: &[u8], rx: usize) -> Vec<u8> {
+        sys.pif_ram = [0; 64];
+        let mut at = 4;
+        sys.pif_ram[at] = cmd.len() as u8;
+        sys.pif_ram[at + 1] = rx as u8;
+        sys.pif_ram[at + 2..at + 2 + cmd.len()].copy_from_slice(cmd);
+        at += 2 + cmd.len() + rx;
+        sys.pif_ram[at] = 0xFE;
+        sys.pif_ram[63] = 1;
+        sys.pif_commands();
+        assert_eq!(sys.pif_ram[5] & 0x80, 0, "no device on channel 4");
+        sys.pif_ram[6 + cmd.len()..6 + cmd.len() + rx].to_vec()
+    }
+
+    #[test]
+    fn eeprom_4k_reads_and_writes_blocks() {
+        let mut sys = system(b"SM");
+        assert_eq!(sys.save.len(), 512);
+        assert_eq!(eeprom(&mut sys, &[0x00], 3), [0x00, 0x80, 0x00]);
+        assert_eq!(eeprom(&mut sys, &[0x04, 3], 8), [0xFF; 8]);
+        assert!(!sys.save_dirty);
+        let data = [1, 2, 3, 4, 5, 6, 7, 8];
+        let mut write = vec![0x05, 3];
+        write.extend_from_slice(&data);
+        assert_eq!(eeprom(&mut sys, &write, 1), [0x00]);
+        assert!(sys.save_dirty);
+        assert_eq!(&sys.save[24..32], &data);
+        assert_eq!(eeprom(&mut sys, &[0x04, 3], 8), data);
+        // A 4 Kbit chip ignores the block number's top two bits.
+        assert_eq!(eeprom(&mut sys, &[0x04, 0x43], 8), data);
+    }
+
+    #[test]
+    fn no_eeprom_means_no_device() {
+        let mut sys = system(b"ZZ");
+        assert!(sys.save.is_empty());
+        sys.pif_ram = [0; 64];
+        sys.pif_ram[4..8].copy_from_slice(&[1, 3, 0x00, 0]);
+        sys.pif_ram[10] = 0xFE;
+        sys.pif_ram[63] = 1;
+        sys.pif_commands();
+        assert_ne!(sys.pif_ram[5] & 0x80, 0);
     }
 }

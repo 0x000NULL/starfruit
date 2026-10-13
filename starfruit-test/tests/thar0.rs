@@ -70,7 +70,13 @@ fn run(data: &[u8], valid_only: bool) -> (usize, Vec<String>, usize) {
         cpu.step(&mut ram);
         steps += 1;
         assert!(steps < 200_000_000, "did not return (pc {:016x})", cpu.pc);
-        assert!(cpu.pc as u32 & !0x1FF != 0x8000_0000, "exception: cause {:08x} epc {:016x} badvaddr {:016x}", cpu.cop0.cause, cpu.cop0.epc, cpu.cop0.bad_vaddr);
+        assert!(
+            cpu.pc as u32 & !0x1FF != 0x8000_0000,
+            "exception: cause {:08x} epc {:016x} badvaddr {:016x}",
+            cpu.cop0.cause,
+            cpu.cop0.epc,
+            cpu.cop0.bad_vaddr
+        );
     }
     let got = &ram.0[phys(mem_at)..phys(mem_at) + mem_len];
     let want = &data[final_off..final_off + mem_len];
@@ -102,7 +108,8 @@ fn run(data: &[u8], valid_only: bool) -> (usize, Vec<String>, usize) {
 fn thar0_cpu_tests() {
     let Some(dir) = tests_dir() else { return };
     let dir = dir.join("thar0");
-    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.to_string_lossy().ends_with("_data.bin")).collect();
+    let mut files: Vec<_> =
+        std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.to_string_lossy().ends_with("_data.bin")).collect();
     files.sort();
     assert_eq!(files.len(), 30, "Thar0's 30 test files");
     let mut failures = Vec::new();

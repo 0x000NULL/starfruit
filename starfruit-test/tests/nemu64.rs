@@ -32,11 +32,7 @@ fn nemu64_test() {
     let Some(dir) = tests_dir() else { return };
     let rom = dir.join("nemu64").join("nemu64-test.z64");
     if !rom.exists() {
-        assert!(
-            std::env::var_os("STARFRUIT_TESTS_REQUIRED").is_none(),
-            "{} missing (run scripts/build-nemu64)",
-            rom.display()
-        );
+        assert!(std::env::var_os("STARFRUIT_TESTS_REQUIRED").is_none(), "{} missing (run scripts/build-nemu64)", rom.display());
         return;
     }
     let mut n64 = starfruit_core::N64::new(open(&rom).unwrap(), true);
@@ -49,19 +45,13 @@ fn nemu64_test() {
     let summary = tty.lines().find(|l| l.starts_with("Finished in "));
     assert!(summary.is_some(), "nemu64-test did not finish in {MAX_FRAMES} fields; last lines:\n{}", tail(tty));
 
-    let mut failed: Vec<&str> = tty
-        .lines()
-        .filter_map(|l| l.strip_prefix("Test '"))
-        .filter_map(|l| l.split_once("' ").map(|(name, _)| name))
-        .collect();
+    let mut failed: Vec<&str> =
+        tty.lines().filter_map(|l| l.strip_prefix("Test '")).filter_map(|l| l.split_once("' ").map(|(name, _)| name)).collect();
     failed.sort_unstable();
     failed.dedup();
 
-    let mut problems: Vec<String> = failed
-        .iter()
-        .filter(|name| !EXCLUDED.iter().any(|(p, _)| name.starts_with(p)))
-        .map(|name| format!("{name}: fails"))
-        .collect();
+    let mut problems: Vec<String> =
+        failed.iter().filter(|name| !EXCLUDED.iter().any(|(p, _)| name.starts_with(p))).map(|name| format!("{name}: fails")).collect();
     for (prefix, _) in EXCLUDED {
         if !failed.iter().any(|name| name.starts_with(prefix)) {
             problems.push(format!("{prefix}: nothing fails under it now; remove it from EXCLUDED"));

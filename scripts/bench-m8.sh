@@ -26,7 +26,7 @@ starfruit=target/dist/starfruit
 
 # fields | cartridge | expected hash | what is on screen at the end
 rows=(
-  "600|Super Mario 64 (USA).z64|10fbe54ba83e3944|Super Mario 64: the title (Mario's head)"
+  "600|Super Mario 64 (USA).z64|68f74224bde93178|Super Mario 64: the title (Mario's head)"
   "1200|Legend of Zelda, The - Ocarina of Time (USA) (Rev 2).z64|c1f0d03b3d90c673|Ocarina of Time: the title"
 )
 

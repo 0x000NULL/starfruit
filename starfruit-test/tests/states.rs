@@ -13,11 +13,14 @@ fn round_trip(path: &Path, before: u32, after: u32) {
     }
     let state = a.save_state();
     let mut b = N64::new(open(path).unwrap(), true);
+    // The save chip is not in the state; a restart reads it from disk, as here.
+    assert!(b.set_save_ram(a.save_ram()));
     b.load_state(&state).unwrap();
     for _ in 0..after {
         a.run_frame();
         b.run_frame();
     }
+    assert_eq!(a.save_ram(), b.save_ram(), "{}: the save chips differ", path.display());
     let at = |n: &N64| (frame_hash(&n.frame()), n.cpu.pc, n.cpu.retired, n.cpu.cop0.count, n.rsp.retired, n.sys.cycles, n.frames);
     assert_eq!(at(&a), at(&b), "{}: the loaded state ran differently", path.display());
     // The state of the loaded machine saves to the same bytes as the original's.
@@ -43,4 +46,24 @@ fn titles() {
         s.spawn(|| round_trip(&dir.join("Super Mario 64 (USA).z64"), 300, 300));
         s.spawn(|| round_trip(&dir.join("Legend of Zelda, The - Ocarina of Time (USA) (Rev 2).z64"), 900, 300));
     });
+}
+
+/// Loading a state never rolls the save chip back: the EEPROM written after the state was taken
+/// survives the load.
+#[test]
+fn load_keeps_the_save() {
+    let Some(dir) = roms_dir() else { return };
+    let path = dir.join("Super Mario 64 (USA).z64");
+    let mut n = N64::new(open(&path).unwrap(), true);
+    for _ in 0..60 {
+        n.run_frame();
+    }
+    let state = n.save_state();
+    let mut save = n.save_ram().to_vec();
+    assert_eq!(save.len(), 512);
+    save[100] ^= 0x5A;
+    assert!(n.set_save_ram(&save));
+    n.load_state(&state).unwrap();
+    assert_eq!(n.save_ram(), &save[..]);
+    assert!(!n.set_save_ram(&save[..8]), "a save of the wrong size is refused");
 }

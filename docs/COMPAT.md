@@ -145,7 +145,7 @@ hands over to the game; nothing renders before the RSP and RDP (M2).
 
 | Title | CIC (IPL3 CRC) | Save | Status |
 |---|---|---|---|
-| Super Mario 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | title screen, pinned @600 fields (M2) |
+| Super Mario 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K (M3) | title screen, pinned @600 fields (M2; re-pinned M3) |
 | The Legend of Zelda: Ocarina of Time (USA) (Rev 2) | 6105 (98BC2C86h) | SRAM | title screen, pinned @1200 fields (M2: the 6105 challenge) |
 | Mario Kart 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K, Controller Pak | boots |
 | GoldenEye 007 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | boots |
@@ -156,3 +156,10 @@ The M2 title pins (`tests/golden.toml` `[titles]`, gate `starfruit-test/tests/ti
 when `STARFRUIT_ROMS` is set) were reviewed from a contact sheet on 2026-10-13. Known
 differences, both M7: specks on Mario's cheeks on SM64's title (edge coverage and the VI's AA
 filter), and a yellow dash on Ocarina of Time's title.
+
+Re-pinned 2026-10-13 (M3, reviewed from a contact sheet): SM64@600 moved from 10fbe54ba83e3944
+to 68f74224bde93178 when its 4 Kbit EEPROM started answering on joybus channel 4 (`savedb.rs`).
+The game probes the chip at boot, so the boot timing changes; field 600 shows the same title
+(PRESS START over Mario's head) at another point in the head's animation. Ocarina of Time's pin
+will move the same way when SRAM is wired up. The save chip is not part of a save state: it lives
+on disk, and loading a state keeps the live chip, so a state never rolls a save back.

@@ -10,6 +10,7 @@ pub mod cpu;
 pub mod rdp;
 pub mod rdram;
 pub mod rsp;
+pub mod savedb;
 pub mod system;
 
 /// serde for byte arrays longer than serde's 32 (save states).
@@ -93,6 +94,10 @@ impl N64 {
             return Err(StateError("the state has a different RDRAM size (Expansion Pak)".into()));
         }
         sys.cart = std::mem::replace(&mut self.sys.cart, Cart::detached());
+        // The save chip stays as it is: loading a state never rolls a save back.
+        sys.save_type = self.sys.save_type;
+        sys.save = std::mem::take(&mut self.sys.save);
+        sys.save_dirty = self.sys.save_dirty;
         cpu.cached = !self.reference;
         sys.set_rdp_threaded(self.sys.rdp.threaded);
         self.cpu = cpu;
@@ -101,6 +106,33 @@ impl N64 {
         self.sys = sys;
         self.frames = frames;
         Ok(())
+    }
+
+    /// The cartridge's save memory (EEPROM), to keep on disk; empty when it has none.
+    pub fn save_ram(&self) -> &[u8] {
+        &self.sys.save
+    }
+
+    /// Restores the save memory from disk (before running; a size that does not match the
+    /// cartridge's chip is refused).
+    pub fn set_save_ram(&mut self, data: &[u8]) -> bool {
+        if data.len() != self.sys.save.len() {
+            return false;
+        }
+        self.sys.save.copy_from_slice(data);
+        true
+    }
+
+    /// Whether the game wrote its save memory since the last call.
+    pub fn take_save_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.sys.save_dirty)
+    }
+
+    /// Controller 1: buttons in the joybus layout (A B Z Start Up Down Left Right, -, -, L R C-Up
+    /// C-Down C-Left C-Right from bit 15) and the stick (x right, y up).
+    pub fn set_pad(&mut self, buttons: u16, stick: (i8, i8)) {
+        self.sys.pad = buttons;
+        self.sys.stick = stick;
     }
 
     /// Whether this is the reference interpreter.

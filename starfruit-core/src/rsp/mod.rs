@@ -162,14 +162,7 @@ fn blank_code() -> Box<[(u32, K); 1024]> {
 
 impl Default for Rsp {
     fn default() -> Rsp {
-        Rsp {
-            r: [0; 32],
-            branch: None,
-            vu: Vu::default(),
-            debt: 0,
-            retired: 0,
-            code: blank_code(),
-        }
+        Rsp { r: [0; 32], branch: None, vu: Vu::default(), debt: 0, retired: 0, code: blank_code() }
     }
 }
 
