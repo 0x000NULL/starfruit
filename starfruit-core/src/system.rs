@@ -6,9 +6,10 @@
 //! joybus, the RI and the RDRAM chips, SP memory, registers and DMA (the RSP itself stays
 //! halted), DP registers, ISViewer (the emulator log at 13FF0000h). The AI is inert.
 
-use crate::cart::Cart;
-use crate::rdp::Rdp;
+use crate::cart::{Cart, Cic};
+use crate::cic6105;
 use crate::cpu::{Bus, BusError, Size};
+use crate::rdp::Rdp;
 use crate::rdram::Rdram;
 
 /// The CPU clock (PClock), Hz.
@@ -207,7 +208,6 @@ pub struct System {
     /// PClocks the CPU's accesses stalled it since it last asked.
     pub stall: u32,
 }
-
 
 impl System {
     pub fn new(cart: Cart, expansion_pak: bool) -> System {
@@ -770,6 +770,13 @@ impl System {
     /// "Joybus Protocol"). Channel 0 is a standard controller; 1-3 are empty. EEPROM and paks
     /// arrive at M3/M5.
     fn pif_commands(&mut self) {
+        if self.pif_ram[63] & 2 != 0 {
+            // The CIC challenge: 15 bytes at 30h answered in place (cic6105.rs).
+            let c: [u8; 15] = self.pif_ram[0x30..0x3F].try_into().unwrap();
+            let r = if self.cart.cic == Cic::C6105 { cic6105::respond(&c) } else { cic6105::respond_dummy(&c) };
+            self.pif_ram[0x30..0x3F].copy_from_slice(&r);
+            self.pif_ram[63] &= !2;
+        }
         if self.pif_ram[63] & 1 == 0 {
             return;
         }

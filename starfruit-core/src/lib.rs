@@ -5,6 +5,7 @@
 
 pub mod boot;
 pub mod cart;
+pub mod cic6105;
 pub mod cpu;
 pub mod rdp;
 pub mod rdram;

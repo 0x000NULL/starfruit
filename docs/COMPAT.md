@@ -50,6 +50,13 @@ captures (krom's .jpg) differ from its PNGs. They are used to find structural er
 Pixel-exact agreement on colour steps (dither, blender rounding) is not a target. The goldens
 are pinned after a contact sheet is reviewed.
 
+**Antialiasing with Z** (raster.rs): an antialiased edge pixel blends with memory only when its
+depth is within dz of the depth in memory, which is the shared edge of two adjacent triangles of
+one surface. A surface in front replaces the pixel, and its own coverage replaces memory's.
+n64brew's "Pipeline" puts blend enable after the depth compare. Blending every edge pixel instead
+draws background-coloured seams across Super Mario 64's head, between triangles that share
+edges. The silhouette's partial coverage is left for the VI's AA filter (M7).
+
 **nemu64-test**
 - M2: none. Every RSP and RDP test passes, including the FilledTriangle coverage and scissor
   tests and the DPC register tests.
@@ -71,8 +78,8 @@ are pinned after a contact sheet is reviewed.
 - **RDRAM:** the chips' current calibration is a model: in manual mode an index below 16 reads
   back zeros, in automatic mode a chip reports the index it was given. libdragon's IPL3 and
   Nintendo's 6101/6102/6103 IPL3s configure 8 MB with it.
-- **PIF:** no CIC challenge exchange yet (run command bit 02h, n64brew "PIF-NUS"): the 6105
-  games use it after boot (M2).
+- **PIF:** the CIC challenge (command bit 02h) answers with the 6105 transform for 6105/7105
+  carts and the bit-inverted dummy for the rest. Ocarina of Time waits on it after boot (M2).
 - **RCP:** the RSP runs microcode (M2: krom RSPTest and nemu64-test's RSP tests); the RDP draws (M2: fill, copy, 1- and 2-cycle; Z;
   coverage as far as SM64's antialiased edges need; LOD and the VI's AA filter are M7); the AI is inert (M4); the PIF's
   joybus answers controller 1 status/read only (M3/M5); VI timing is the line count of H/V_SYNC
