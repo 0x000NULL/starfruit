@@ -30,6 +30,9 @@ struct Args {
     /// Trace the last N instructions before the end (pc and disassembly).
     #[arg(long)]
     trace: Option<usize>,
+    /// With --trace: stop as soon as the pc (low 32 bits) enters LO-HI (hex, HI exclusive).
+    #[arg(long, value_name = "LO-HI")]
+    stop_pc: Option<String>,
     /// Print the krom verdict (PASS/FAIL words on screen), with the fetched krom tree here.
     #[arg(long)]
     krom: Option<PathBuf>,
@@ -55,7 +58,21 @@ fn run() -> Result<bool> {
     }
     let mut n64 = starfruit_core::N64::new(cart, true);
     let mut ring: std::collections::VecDeque<(u64, u32)> = Default::default();
+    let stop = match &args.stop_pc {
+        None => None,
+        Some(r) => {
+            let parse = |x: &str| u32::from_str_radix(x.trim_start_matches("0x"), 16);
+            match r.split_once('-').map(|(a, b)| (parse(a), parse(b))) {
+                Some((Ok(lo), Ok(hi))) => Some(lo..hi),
+                _ => bail!("--stop-pc wants LO-HI in hex"),
+            }
+        }
+    };
+    let mut stopped = false;
     for _ in 0..args.frames {
+        if stopped {
+            break;
+        }
         match args.trace {
             None => n64.run_frame(),
             Some(n) => {
@@ -63,6 +80,11 @@ fn run() -> Result<bool> {
                 let limit = n64.sys.cycles + 2 * starfruit_core::system::CYCLES_PER_FRAME_PAL;
                 while !n64.sys.frame_done && n64.sys.cycles < limit {
                     let pc = n64.cpu.pc;
+                    if stop.as_ref().is_some_and(|r| r.contains(&(pc as u32))) {
+                        println!("stopped: pc {:08x} in --stop-pc", pc as u32);
+                        stopped = true;
+                        break;
+                    }
                     let op = peek(&mut n64, pc);
                     if ring.len() == n {
                         ring.pop_front();

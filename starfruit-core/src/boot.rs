@@ -36,6 +36,12 @@ pub fn hle(cpu: &mut Cpu, sys: &mut System) {
     cpu.r[reg::S6] = sys.cart.cic.seed() as u64;
     cpu.r[reg::S7] = 0;
     cpu.r[reg::SP] = IPL3_SP;
+    // t1-t3 and ra as IPL2 leaves them (libdragon's boot/boot_trampoline.S, which restores
+    // them for the IPL3 it chains to); the 6105 IPL3 addresses DMEM through t3.
+    cpu.r[9] = 0;
+    cpu.r[10] = 0x40;
+    cpu.r[11] = 0xFFFF_FFFF_A400_0040;
+    cpu.r[reg::RA] = 0xFFFF_FFFF_A400_1550;
     // COP0 as a console leaves it after the PIF's stages. Status: CU0, CU1, FR, kernel mode,
     // 32-bit addressing, interrupts off (nemu64-test's StartupTest; krom's CPUTest/CP0 and
     // Exceptions expect 241000E0h, which nemu64-test documents as an EverDrive64 bug). The rest:

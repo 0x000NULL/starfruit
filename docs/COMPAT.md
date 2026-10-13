@@ -49,8 +49,8 @@ VR4300's result for it is not modelled, so only DIV's 11 valid-operand records a
 - **RDRAM:** the chips' current calibration is a model: in manual mode an index below 16 reads
   back zeros, in automatic mode a chip reports the index it was given. libdragon's IPL3 and
   Nintendo's 6101/6102/6103 IPL3s configure 8 MB with it.
-- **PIF:** no CIC challenge exchange, which the 6105 IPL3 uses; Ocarina of Time does not reach
-  its game yet, most likely for that (M2 needs its title screen).
+- **PIF:** no CIC challenge exchange yet (run command bit 02h, n64brew "PIF-NUS"): the 6105
+  games use it after boot (M2).
 - **RCP:** the RSP stays halted (M2); the RDP is not drawn (M2); the AI is inert (M4); the PIF's
   joybus answers controller 1 status/read only (M3/M5); VI timing is the line count of H/V_SYNC
   at each standard's VI clock, the picture the raw framebuffer window (scaler, filters and
@@ -64,7 +64,7 @@ hands over to the game; nothing renders before the RSP and RDP (M2).
 | Title | CIC (IPL3 CRC) | Save | Status |
 |---|---|---|---|
 | Super Mario 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | boots |
-| The Legend of Zelda: Ocarina of Time (USA) (Rev 2) | 6105 (98BC2C86h) | SRAM | does not reach the game: its seed changes nothing, so it fails earlier; the 6105 IPL3's CIC challenge (not emulated) is the likely cause |
+| The Legend of Zelda: Ocarina of Time (USA) (Rev 2) | 6105 (98BC2C86h) | SRAM | boots (once the boot HLE set t1-t3 and ra, M2) |
 | Mario Kart 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K, Controller Pak | boots |
 | GoldenEye 007 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | boots |
 | Star Fox 64 (USA) (Rev 1) | 6101 (6170A4A1h) | EEPROM 4K, Rumble Pak | boots |

@@ -84,9 +84,8 @@ impl Cic {
 
 /// Known IPL3s by Starfruit's CRC-32 of bytes 40h-FFFh. The CRCs are computed by Starfruit from
 /// the carts themselves; each CIC is n64brew's for that game, confirmed where the seed is what
-/// takes the IPL3 past its checksum into the game, a wrong seed failing it (6101, 6102, 6103).
-/// 6105 awaits the PIF's challenge exchange (docs/CLEAN-ROOM.md "CIC detection",
-/// docs/COMPAT.md). The table grows as carts arrive.
+/// takes the IPL3 past its checksum into the game, a wrong seed failing it (all four so far;
+/// docs/CLEAN-ROOM.md "CIC detection"). The table grows as carts arrive.
 const KNOWN_IPL3: &[(u32, Cic)] = &[
     // Super Mario 64, Mario Kart 64, GoldenEye 007 (USA); krom's test ROMs.
     (0x90BB_6CB5, Cic::C6102),
