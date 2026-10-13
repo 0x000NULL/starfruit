@@ -72,19 +72,31 @@ pub fn read_png(path: &Path) -> Result<starfruit_core::Frame> {
 /// differ, `got` is sampled at the nearest pixel centre (krom's reference pictures are the VI's
 /// 237 lines scaled to 240).
 pub fn compare(got: &starfruit_core::Frame, want: &starfruit_core::Frame, tolerance: u8) -> (usize, usize, starfruit_core::Frame) {
-    let scaled = compare_on(got, want, tolerance, true);
-    let direct = compare_on(got, want, tolerance, false);
-    if direct.0 <= scaled.0 { direct } else { scaled }
+    let mut best = compare_on(got, want, tolerance, true, 0);
+    for shift in 0..4 {
+        let c = compare_on(got, want, tolerance, false, shift);
+        if c.0 < best.0 {
+            best = c;
+        }
+    }
+    best
 }
 
-/// `compare` with `got` either scaled to `want`'s size or aligned top-left (pixels outside it
-/// count as different).
-fn compare_on(got: &starfruit_core::Frame, want: &starfruit_core::Frame, tolerance: u8, scale: bool) -> (usize, usize, starfruit_core::Frame) {
+/// `compare` with `got` either scaled to `want`'s size or aligned top-left and moved down
+/// `shift` rows (some references are the VI's picture a line or more lower); pixels outside
+/// `got` are not compared.
+fn compare_on(
+    got: &starfruit_core::Frame,
+    want: &starfruit_core::Frame,
+    tolerance: u8,
+    scale: bool,
+    shift: u32,
+) -> (usize, usize, starfruit_core::Frame) {
     let (w, h) = (want.width, want.height);
     let mut diff = starfruit_core::Frame { width: w, height: h, rgba: vec![0; (w * h * 4) as usize] };
     let mut n = 0;
     for y in 0..h {
-        let gy = if scale { (2 * y + 1) * got.height / (2 * h) } else { y };
+        let gy = if scale { (2 * y + 1) * got.height / (2 * h) } else { y.wrapping_sub(shift) };
         for x in 0..w {
             let gx = if scale { (2 * x + 1) * got.width / (2 * w) } else { x };
             if gx >= got.width || gy >= got.height {

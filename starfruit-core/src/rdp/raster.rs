@@ -353,6 +353,7 @@ impl Rdp {
             return;
         }
         let qleft = ((sc.xh as i64 + 3) >> 2) << 2;
+        let inclusive = self.modes.cycle == CYCLE_FILL;
         let qright = sc.xl as i64;
         let y0 = (p.yh & !3) as i64;
         for row in (ytop >> 2)..=((ybot - 1) >> 2) {
@@ -377,7 +378,9 @@ impl Rdp {
                     continue;
                 }
                 let l = (left >> 16).max(qleft);
-                let r = ((right - 8) >> 16).min(qright - 1);
+                // FILL spans include the right edge's quarter column (krom's fill
+                // triangles are a pixel wider on the right than the 1-cycle walk).
+                let r = if inclusive { right >> 16 } else { (right - 8) >> 16 }.min(qright - 1);
                 if r < l {
                     continue;
                 }
@@ -434,7 +437,17 @@ impl Rdp {
                 (0, 0)
             };
             if copy {
-                rdp.copy_pixel(mem, x, y, p.tile, s >> 5, t >> 5);
+                // COPY steps once per 64-bit group of pixels: S advances by DsDx per group, the
+                // group's pixels take consecutive texels (as copy_rect does).
+                let per = match rdp.color.size {
+                    1 => 8,
+                    3 => 2,
+                    _ => 4,
+                };
+                let xg = x & !(per - 1);
+                let dxg = (((xg as i64) << 16) - xmaj) / per as i64;
+                let sg = p.attr[S].v + p.attr[S].de * rows + ((p.attr[S].dx * dxg) >> 16);
+                rdp.copy_pixel(mem, x, y, p.tile, ((sg >> 16) as i32 >> 5) + (x - xg), t >> 5);
                 return;
             }
             let mut shade = [0; 4];
