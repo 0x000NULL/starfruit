@@ -11,11 +11,13 @@
 //! - What the RDP reads besides its own images is texels, in the three load commands. The
 //!   emulation thread copies the bytes a load reads when the load arrives (`Snap`), which is
 //!   when the serial RDP would have read them, and the worker loads from the copy.
-//! - What the RDP writes is the color and depth images. Each draw marks the byte ranges it can
-//!   reach (the scissor bounds every draw; a page bitmap filters first, as games keep data in
-//!   the page after a buffer); any CPU load or store, DMA, DP command fetch or VI read inside one
-//!   waits for the worker to finish first (`guard`, `wait_range`), and an instruction fetch from
-//!   one takes the slow path. Snapshots guard their bytes too, so a
+//! - What the RDP writes is the color and depth images. Each draw marks the rows it can reach
+//!   (the draw and the scissor bound them), with the batch it is in; a page bitmap filters
+//!   first, as games keep data in the page after a buffer. Any CPU load or store, DMA, DP
+//!   command fetch or VI read inside a marked range waits until the worker has finished the last
+//!   batch that may write it (`guard`, `wait_range`); an instruction fetch there takes the slow
+//!   path. Ocarina of Time reads its Z buffer's first pixel each frame, so this waits for the
+//!   draws that reach row 0, not for the frame. Snapshots guard their bytes too, so a
 //!   texture rendered by an earlier draw is read after it is drawn.
 //!
 //! So every access lands in the same order as in the serial run. The worker writes RDRAM through
@@ -78,6 +80,15 @@ impl Drop for Worker {
 
 const PAGE: u32 = 12;
 
+/// Bytes the draws of one batch may write in one image (grown as its draws reach further).
+#[derive(Clone, Copy)]
+struct Range {
+    base: u32,
+    lo: u32,
+    hi: u32,
+    batch: u64,
+}
+
 pub struct RdpUnit {
     rdp: Arc<Mutex<Rdp>>,
     /// Use a worker thread (spawned at the first batch).
@@ -97,8 +108,8 @@ pub struct RdpUnit {
     /// Per RDRAM page: a draw sent or batched since the worker was last known idle may write it.
     marks: Vec<bool>,
     marked: Vec<u32>,
-    /// The byte ranges behind the marks.
-    ranges: Vec<(u32, u32)>,
+    /// The byte ranges behind the marks, each with the batch whose draws may write it.
+    ranges: Vec<Range>,
 }
 
 impl RdpUnit {
@@ -193,102 +204,135 @@ impl RdpUnit {
         let batch = std::mem::take(&mut self.batch);
         worker.tx.as_ref().unwrap().send(batch).expect("RDP worker gone");
         self.sent += 1;
+        // Ranges of batches the worker has finished need no wait: drop them as we go, so the
+        // list (and the marks) stay as short as the work in flight.
+        self.prune();
     }
 
-    /// Before the emulation thread touches RDRAM [lo, hi): waits for the worker if a draw it has
-    /// not finished may write there.
+    /// Before the emulation thread touches RDRAM [lo, hi): waits until the worker has finished
+    /// the last batch with a draw that may write there (later batches run on).
     #[inline]
     pub fn guard(&mut self, mem: &mut [u8], lo: u32, hi: u32) {
-        if !self.marked.is_empty() && self.hits(lo, hi) {
-            self.drain(mem);
+        if self.marked.is_empty() {
+            return;
+        }
+        if let Some(b) = self.last_writer(lo, hi) {
+            if b > self.sent {
+                self.flush(mem);
+            }
+            self.wait_for(b);
+            self.prune();
         }
     }
 
     /// Whether RDRAM [lo, hi) is safe to read now without waiting (instruction fetch).
     #[inline]
     pub fn clear_at(&self, lo: u32, hi: u32) -> bool {
-        self.marked.is_empty() || !self.hits(lo, hi) || self.idle()
+        self.marked.is_empty() || self.last_writer(lo, hi).is_none_or(|b| b <= self.done())
     }
 
-    /// `guard` for a reader that cannot change the marks (the VI picture): waits, keeps them.
+    /// `guard` for a reader that cannot change the marks (the VI picture, between `dp_run`s, so
+    /// nothing is left unsent).
     pub fn wait_range(&self, lo: u32, hi: u32) {
-        if !self.marked.is_empty() && self.hits(lo, hi) {
-            self.wait_idle();
+        if self.marked.is_empty() {
+            return;
+        }
+        if let Some(b) = self.last_writer(lo, hi) {
+            assert!(b <= self.sent, "RDP batch not sent before the VI read");
+            self.wait_for(b);
         }
     }
 
+    /// The last batch with a draw that may write [lo, hi), if any.
     #[inline]
-    fn hits(&self, lo: u32, hi: u32) -> bool {
+    fn last_writer(&self, lo: u32, hi: u32) -> Option<u64> {
         let last = (self.marks.len() as u32).saturating_sub(1);
-        if hi <= lo {
-            return false;
+        if hi <= lo || !((lo >> PAGE).min(last)..=((hi - 1) >> PAGE).min(last)).any(|p| self.marks[p as usize]) {
+            return None;
         }
-        ((lo >> PAGE).min(last)..=((hi - 1) >> PAGE).min(last)).any(|p| self.marks[p as usize])
-            && self.ranges.iter().any(|&(a, b)| lo < b && a < hi)
+        self.ranges.iter().filter(|r| lo < r.hi && r.lo < hi).map(|r| r.batch).max()
+    }
+
+    /// Drops the ranges of finished batches, and the marks with the last of them.
+    fn prune(&mut self) {
+        let done = self.done();
+        self.ranges.retain(|r| r.batch > done);
+        if self.ranges.is_empty() {
+            for p in self.marked.drain(..) {
+                self.marks[p as usize] = false;
+            }
+        }
     }
 
     /// Sends what is batched, waits for the worker to finish it, and clears the marks.
     fn drain(&mut self, mem: &mut [u8]) {
         self.flush(mem);
-        self.wait_idle();
-        for p in self.marked.drain(..) {
-            self.marks[p as usize] = false;
-        }
-        self.ranges.clear();
+        self.wait_for(self.sent);
+        self.prune();
     }
 
-    fn idle(&self) -> bool {
-        self.batch.is_empty() && self.worker.as_ref().is_none_or(|w| w.done.0.lock().unwrap().batches == self.sent)
+    /// Batches the worker has finished.
+    fn done(&self) -> u64 {
+        self.worker.as_ref().map_or(self.sent, |w| w.done.0.lock().unwrap().batches)
     }
 
     fn wait_idle(&self) {
-        let Some(w) = &self.worker else { return };
         assert!(self.batch.is_empty() || !self.threaded, "RDP batch not sent before waiting");
+        self.wait_for(self.sent);
+    }
+
+    fn wait_for(&self, batch: u64) {
+        let Some(w) = &self.worker else { return };
         let (lock, cv) = &*w.done;
         let mut d = lock.lock().unwrap();
-        while d.batches < self.sent && !d.panicked {
+        while d.batches < batch && !d.panicked {
             d = cv.wait(d).unwrap();
         }
         assert!(!d.panicked, "the RDP worker panicked");
     }
 
-    /// Marks what a draw can write: the color image up to the last pixel it can reach, and the
-    /// depth image likewise when the modes compare or update Z. Every write is one pixel. Rows
-    /// stop at the draw's own bottom and the scissor's (exclusive, as the walkers clip them);
-    /// columns at the scissor's right edge, or a rectangle's own (inclusive), and run on into
-    /// the next row when that is wider than the image.
+    /// Marks what a draw can write, from its first row to the last pixel it can reach, in the
+    /// color image and, when the modes compare or update Z, the depth image. Every write is one
+    /// pixel. Rows run from the draw's own top or the scissor's, whichever is lower, to the
+    /// draw's own bottom or the scissor's (exclusive, as the walkers clip them); columns to the
+    /// scissor's right edge, or a rectangle's own (inclusive), running on into the next row when
+    /// that is wider than the image.
     fn mark_draw(&mut self, id: u8, w: u64) {
         let sc = self.scissor;
-        let (row, col) = if id >= 0x24 {
+        let (top, row, col) = if id >= 0x24 {
             let f = |n: u32| ((w >> n) & 0xFFF) as i32;
-            ((f(32) >> 2).min((sc.yl - 1) >> 2), (f(44) >> 2).min(sc.xl >> 2))
+            ((f(0) >> 2).max(sc.yh >> 2), (f(32) >> 2).min((sc.yl - 1) >> 2), (f(44) >> 2).min(sc.xl >> 2))
         } else {
-            let yl = (((w >> 32) & 0x3FFF) as i32) << 18 >> 18;
-            ((yl.min(sc.yl) - 1) >> 2, (sc.xl - 1) >> 2)
+            let y = |n: u32| (((w >> n) & 0x3FFF) as i32) << 18 >> 18;
+            (y(0).max(sc.yh) >> 2, (y(32).min(sc.yl) - 1) >> 2, (sc.xl - 1) >> 2)
         };
-        if row < 0 || col < 0 {
+        if row < 0 || col < 0 || top > row {
             return;
         }
-        let pixels = row as u32 * self.color.width + col as u32 + 1;
+        let width = self.color.width;
+        let first = top.max(0) as u32 * width;
+        let pixels = row as u32 * width + col as u32 + 1;
         let color = self.color.addr;
-        self.mark(color, color + ((pixels << self.color.size) >> 1) + 1);
+        // Bytes: half a byte per pixel at 4 bits (rounded), 1, 2 or 4.
+        self.mark(color, color + (first << self.color.size) / 2, color + (pixels << self.color.size).div_ceil(2));
         if self.modes.z_compare || self.modes.z_update {
-            self.mark(self.z_addr, self.z_addr + pixels * 2);
+            self.mark(self.z_addr, self.z_addr + first * 2, self.z_addr + pixels * 2);
         }
     }
 
-    /// Adds [lo, hi) to the marks: one range per image base, grown as draws reach further.
-    fn mark(&mut self, lo: u32, hi: u32) {
-        let from = match self.ranges.iter_mut().find(|r| r.0 == lo) {
-            Some(r) if r.1 >= hi => return,
-            Some(r) => std::mem::replace(&mut r.1, hi),
-            None => {
-                self.ranges.push((lo, hi));
-                lo
+    /// Adds [lo, hi) of the image at `base` to the batch being built.
+    fn mark(&mut self, base: u32, lo: u32, hi: u32) {
+        let batch = self.sent + 1;
+        match self.ranges.iter_mut().rev().find(|r| r.base == base && r.batch == batch) {
+            Some(r) if r.lo <= lo && hi <= r.hi => return,
+            Some(r) => {
+                r.lo = r.lo.min(lo);
+                r.hi = r.hi.max(hi);
             }
-        };
+            None => self.ranges.push(Range { base, lo, hi, batch }),
+        }
         let last = (self.marks.len() as u32).saturating_sub(1);
-        for p in (from >> PAGE).min(last)..=((hi - 1) >> PAGE).min(last) {
+        for p in (lo >> PAGE).min(last)..=((hi - 1) >> PAGE).min(last) {
             if !self.marks[p as usize] {
                 self.marks[p as usize] = true;
                 self.marked.push(p);

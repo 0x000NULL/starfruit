@@ -133,9 +133,10 @@ translation while Status, the ASID and the TLB are unchanged. The **RDP worker t
 marks the color/Z bytes each draw can write; any CPU, DMA, DP or VI access to a marked byte waits
 for the worker, so every access happens in the serial order. `STARFRUIT_INTERPRETER=reference`
 turns all three off (`STARFRUIT_RDP=serial` or `starfruit --serial` only the thread); CI runs
-every gate in both modes, and `tests/titles.rs` runs both in lockstep. Ocarina of Time reads its
-Z buffer from the CPU each frame (at 12C700h) and its Z clear writes the byte after the buffer,
-which it also uses, so there the CPU waits for the RDP and the worker overlaps less.
+every gate in both modes, and `tests/titles.rs` runs both in lockstep. A marked range carries
+the batch (one per DP run) whose draws may write it, from the draw's first row to its last pixel,
+and an access waits only for that batch: Ocarina of Time reads its Z buffer's first pixel from
+the CPU each frame (12C700h), which waits for the draws reaching row 0, not the whole frame.
 
 ## Exit titles
 
