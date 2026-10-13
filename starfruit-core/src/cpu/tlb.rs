@@ -37,11 +37,15 @@ pub enum Lookup {
 #[cfg_attr(feature = "savestate", derive(serde::Serialize, serde::Deserialize))]
 pub struct Tlb {
     pub entries: [Entry; 32],
+    /// Bumped by every write, so cached translations (the CPU's fetch page) can tell they are
+    /// stale.
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    pub generation: u32,
 }
 
 impl Default for Tlb {
     fn default() -> Tlb {
-        Tlb { entries: [Entry::default(); 32] }
+        Tlb { entries: [Entry::default(); 32], generation: 0 }
     }
 }
 
@@ -90,6 +94,7 @@ impl Tlb {
     /// TLBWI / TLBWR. The mask is kept per bit pair: a pair whose upper bit is set counts as
     /// both set, otherwise as clear (nemu64-test).
     pub fn write(&mut self, i: usize, page_mask: u64, entry_hi: u64, lo0: u64, lo1: u64) {
+        self.generation = self.generation.wrapping_add(1);
         let upper = page_mask & 0x0155_4000;
         let page_mask = upper | upper >> 1;
         self.entries[i & 31] = Entry {

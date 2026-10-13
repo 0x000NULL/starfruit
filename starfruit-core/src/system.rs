@@ -946,4 +946,9 @@ impl Bus for System {
     fn take_stall(&mut self) -> u32 {
         std::mem::take(&mut self.stall)
     }
+
+    #[inline]
+    fn ram(&self) -> Option<&[u8]> {
+        self.rdram.plain.then_some(&self.rdram.mem[..])
+    }
 }

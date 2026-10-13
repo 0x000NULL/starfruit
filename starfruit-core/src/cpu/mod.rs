@@ -79,6 +79,29 @@ pub trait Bus {
     fn take_stall(&mut self) -> u32 {
         0
     }
+    /// RDRAM as plain bytes from physical address 0, when a word read there is exactly a read of
+    /// these bytes with no side effects or stall: instruction fetches then read it directly.
+    fn ram(&self) -> Option<&[u8]> {
+        None
+    }
+}
+
+/// The last instruction page translated: valid while Status, the ASID and the TLB are what they
+/// were when it was filled (every input of `translate` for a fetch).
+#[derive(Clone, Copy)]
+struct FetchPage {
+    vpage: u64,
+    ppage: u32,
+    status: u64,
+    asid: u8,
+    tlb: u32,
+}
+
+impl Default for FetchPage {
+    fn default() -> FetchPage {
+        // Never matches: no fetch address has these bits (fetches are 4-aligned, vpage is >> 12).
+        FetchPage { vpage: u64::MAX, ppage: 0, status: 0, asid: 0, tlb: 0 }
+    }
 }
 
 /// What an access is for (selects the exception codes).
@@ -115,6 +138,8 @@ pub struct Cpu {
     /// PClocks the instruction now executing stalls the pipeline beyond its one cycle.
     #[cfg_attr(feature = "savestate", serde(skip))]
     stall: u32,
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    fetch_page: FetchPage,
 }
 
 /// The instruction now executing, for exceptions raised by it.
@@ -144,6 +169,7 @@ impl Default for Cpu {
             retired: 0,
             cur: Cur::default(),
             stall: 0,
+            fetch_page: FetchPage::default(),
         }
     }
 }
@@ -322,8 +348,30 @@ impl Cpu {
         if pc & 3 != 0 {
             return Err(Exc::AdEL);
         }
-        let paddr = self.translate(pc, Access::Fetch)?;
+        let f = self.fetch_page;
+        let paddr = if pc >> 12 == f.vpage
+            && self.cop0.status == f.status
+            && self.cop0.asid() == f.asid
+            && self.tlb.generation == f.tlb
+        {
+            f.ppage | (pc as u32 & 0xFFF)
+        } else {
+            let paddr = self.translate(pc, Access::Fetch)?;
+            self.fetch_page = FetchPage {
+                vpage: pc >> 12,
+                ppage: paddr & !0xFFF,
+                status: self.cop0.status,
+                asid: self.cop0.asid(),
+                tlb: self.tlb.generation,
+            };
+            paddr
+        };
         let paddr = if self.cop0.reverse_endian() { paddr ^ 4 } else { paddr };
+        if paddr < 0x03F0_0000
+            && let Some(w) = bus.ram().and_then(|m| m.get(paddr as usize..paddr as usize + 4))
+        {
+            return Ok(u32::from_be_bytes(w.try_into().unwrap()));
+        }
         bus.fetch(paddr).map_err(|_| Exc::Ibe)
     }
 
