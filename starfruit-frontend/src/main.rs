@@ -1,9 +1,9 @@
-//! `starfruit`: the desktop player. M0 in progress: only the headless runner exists, and it loads
-//! the cartridge and reports it; `--frames` and `--dump` run once the boot HLE and VI land.
+//! `starfruit`: the desktop player. Until M3 only the headless runner exists: it boots the
+//! cartridge, runs `--frames` fields and prints the frame hash, optionally dumping the picture.
 //!
 //! `--headless --frames N [--dump out.png] <rom>`. Exit status: 0 ok, 2 error.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use clap::Parser;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -38,10 +38,11 @@ fn main() -> ExitCode {
 
 fn headless(cli: &Cli) -> Result<()> {
     let rom = cli.rom.as_ref().ok_or_else(|| anyhow!("--headless needs a cartridge image"))?;
-    let cart = starfruit_test::open(rom)?;
-    println!("{}", cart.describe());
-    if cli.dump.is_some() {
-        bail!("--dump needs the VI, which is not implemented yet (M0)");
+    let n64 = starfruit_test::run(rom, cli.frames)?;
+    let frame = n64.frame();
+    println!("{} frames, {}x{}, hash {:016x}", n64.frames, frame.width, frame.height, starfruit_test::frame_hash(&frame));
+    if let Some(p) = &cli.dump {
+        starfruit_test::write_png(&frame, p)?;
     }
     Ok(())
 }

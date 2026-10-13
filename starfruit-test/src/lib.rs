@@ -52,3 +52,37 @@ pub fn open(path: &Path) -> Result<Cart> {
     let rom = read_image(path)?;
     Cart::new(rom).with_context(|| format!("loading {}", path.display()))
 }
+
+/// The frame hash goldens pin: xxh3-64 of width, height (little-endian u32s) and the RGBA bytes.
+pub fn frame_hash(f: &starfruit_core::Frame) -> u64 {
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    h.update(&f.width.to_le_bytes());
+    h.update(&f.height.to_le_bytes());
+    h.update(&f.rgba);
+    h.digest()
+}
+
+/// Writes a frame as an RGBA PNG.
+pub fn write_png(f: &starfruit_core::Frame, path: &Path) -> Result<()> {
+    let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), f.width, f.height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()?.write_image_data(&f.rgba)?;
+    Ok(())
+}
+
+/// Boots `path` and runs `frames` fields.
+pub fn run(path: &Path, frames: u32) -> Result<starfruit_core::N64> {
+    let cart = open(path)?;
+    let mut n64 = starfruit_core::N64::new(cart, true);
+    for _ in 0..frames {
+        n64.run_frame();
+    }
+    Ok(n64)
+}
+
+/// The repository root (for the committed test ROMs).
+pub fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}

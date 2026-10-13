@@ -19,3 +19,5 @@ starfruit-core = { path = "../starfruit-core", features = ["savestate"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+png = "0.18"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }

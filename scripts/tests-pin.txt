@@ -1,0 +1,7 @@
+# Test suites fetched into STARFRUIT_TESTS_DIR (licences agreed 2026-10-13, docs/CLEAN-ROOM.md).
+# name repo commit
+krom PeterLemon/N64 7085543e4a19d8c539fc9e0a4d2869e788b4ed4b
+thar0 Thar0/N64-CPU-Tests fca9f40600f3bad680235b55d5a6ada486094418
+imagesize rasky/n64-vi-imagesize 90e360de4839dff3c085ef8a91e75950817c4d54
+texsampling Mr-Wiseguy/tex_sampling_rom 78f2f6f4b17de2c7d3864f34669c744dcd965674
+nemu64 thelemmy/nemu64-test 9a8b9f7d94ee2f6f57d7feed70c98c22cdc30e6c

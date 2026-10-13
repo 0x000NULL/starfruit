@@ -1,9 +1,9 @@
-//! `starfruit-test`: load a cartridge headless and report on it.
-//! Exit status: 0 pass, 1 a check failed, 2 error (bad image, I/O).
-//!
-//! M0 in progress: `--boot` prints the cartridge line; running frames arrives with the boot HLE.
+//! `starfruit-test`: boot a cartridge headless, run N frames, hash or dump the picture.
+//! Exit status: 0 pass, 1 a check failed (`--expect`), 2 error (bad image, I/O).
 
+use anyhow::{Result, bail};
 use clap::Parser;
+use starfruit_core::cpu::disasm::disasm;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -15,21 +15,87 @@ struct Args {
     /// Print the cartridge line and exit.
     #[arg(long)]
     boot: bool,
+    /// Frames (VI fields) to run.
+    #[arg(long, default_value_t = 60)]
+    frames: u32,
+    /// Write the final picture as a PNG.
+    #[arg(long)]
+    png: Option<PathBuf>,
+    /// Expected frame hash (16 hex digits); a mismatch exits 1.
+    #[arg(long)]
+    expect: Option<String>,
+    /// Print what the guest logged through ISViewer at the end.
+    #[arg(long)]
+    tty: bool,
+    /// Trace the last N instructions before the end (pc and disassembly).
+    #[arg(long)]
+    trace: Option<usize>,
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
-    let cart = match starfruit_test::open(&args.image) {
-        Ok(cart) => cart,
+    match run() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
         Err(e) => {
             eprintln!("starfruit-test: {e:#}");
-            return ExitCode::from(2);
+            ExitCode::from(2)
         }
-    };
+    }
+}
+
+fn run() -> Result<bool> {
+    let args = Args::parse();
+    let cart = starfruit_test::open(&args.image)?;
     println!("{}", cart.describe());
     if args.boot {
-        return ExitCode::SUCCESS;
+        return Ok(true);
     }
-    eprintln!("starfruit-test: running frames is not implemented yet (M0)");
-    ExitCode::from(2)
+    let mut n64 = starfruit_core::N64::new(cart, true);
+    let mut ring: std::collections::VecDeque<(u64, u32)> = Default::default();
+    for _ in 0..args.frames {
+        match args.trace {
+            None => n64.run_frame(),
+            Some(n) => {
+                n64.sys.frame_done = false;
+                let limit = n64.sys.cycles + 2 * starfruit_core::system::CYCLES_PER_FRAME_PAL;
+                while !n64.sys.frame_done && n64.sys.cycles < limit {
+                    let pc = n64.cpu.pc;
+                    let op = peek(&mut n64, pc);
+                    if ring.len() == n {
+                        ring.pop_front();
+                    }
+                    ring.push_back((pc, op));
+                    n64.cpu.step(&mut n64.sys);
+                }
+                n64.frames += 1;
+            }
+        }
+    }
+    for (pc, op) in &ring {
+        println!("{:08x}  {:08x}  {}", *pc as u32, op, disasm(*op, *pc as u32));
+    }
+    if args.tty {
+        print!("{}", n64.tty());
+    }
+    let frame = n64.frame();
+    let hash = starfruit_test::frame_hash(&frame);
+    println!("frame {} {}x{} {:016x} pc {:08x}", n64.frames, frame.width, frame.height, hash, n64.cpu.pc as u32);
+    if let Some(p) = &args.png {
+        starfruit_test::write_png(&frame, p)?;
+    }
+    if let Some(e) = &args.expect {
+        let Ok(want) = u64::from_str_radix(e, 16) else { bail!("--expect wants 16 hex digits") };
+        if want != hash {
+            eprintln!("starfruit-test: frame hash {hash:016x}, expected {want:016x}");
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The instruction word at a kseg0/kseg1 or DMEM pc, for traces (0 elsewhere).
+fn peek(n64: &mut starfruit_core::N64, pc: u64) -> u32 {
+    use starfruit_core::cpu::{Bus, Size};
+    let v = pc as u32;
+    if v >> 29 == 4 || v >> 29 == 5 { n64.sys.read(v & 0x1FFF_FFFF, Size::Word).map_or(0, |x| x as u32) } else { 0 }
 }

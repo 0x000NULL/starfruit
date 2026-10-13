@@ -8,7 +8,7 @@ static uint32_t rgb(int r, int g, int b) { return graphics_make_color(r, g, b, 2
 
 int main(void) {
     debug_init(DEBUG_FEATURE_LOG_EMU);
-    display_init(RESOLUTION_320x240, DEPTH_16_BPP, 2, GAMMA_NONE, FILTERS_DISABLED);
+    display_init(RESOLUTION_320x240, DEPTH_16_BPP, 2, GAMMA_NONE, FILTERS_RESAMPLE);
 
     const uint32_t paper = rgb(0xF4, 0xEF, 0xE3);
     const uint32_t ink = rgb(0x1A, 0x1A, 0x1A);
