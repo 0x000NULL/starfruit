@@ -10,9 +10,14 @@ pub enum SaveType {
     Eeprom4k,
     /// 16 Kbit (2048 bytes) on the joybus, channel 4.
     Eeprom16k,
+    /// 256 Kbit (32 KiB) battery-backed SRAM on the PI at 0800_0000h.
+    Sram32k,
+    /// 1 Mbit (128 KiB) FlashRAM on the PI at 0800_0000h (`flash`).
+    Flash1m,
 }
 
 impl SaveType {
+    #[cfg_attr(not(feature = "savestate"), allow(dead_code))]
     pub(crate) fn none() -> SaveType {
         SaveType::None
     }
@@ -23,6 +28,23 @@ impl SaveType {
             SaveType::None => 0,
             SaveType::Eeprom4k => 512,
             SaveType::Eeprom16k => 2048,
+            SaveType::Sram32k => 32 << 10,
+            SaveType::Flash1m => crate::flash::SIZE,
+        }
+    }
+
+    /// Whether the chip answers on the joybus (an EEPROM) rather than the PI.
+    pub fn is_eeprom(self) -> bool {
+        matches!(self, SaveType::Eeprom4k | SaveType::Eeprom16k)
+    }
+
+    /// The save file's extension: `eep`, `sra` or `fla` (none for no chip).
+    pub fn extension(self) -> &'static str {
+        match self {
+            SaveType::None => "",
+            SaveType::Eeprom4k | SaveType::Eeprom16k => "eep",
+            SaveType::Sram32k => "sra",
+            SaveType::Flash1m => "fla",
         }
     }
 }
@@ -37,6 +59,10 @@ const TABLE: &[([u8; 2], SaveType)] = &[
     (*b"FX", SaveType::Eeprom4k),
     // GoldenEye 007: 4 Kbit EEPROM.
     (*b"GE", SaveType::Eeprom4k),
+    // The Legend of Zelda: Ocarina of Time: 256 Kbit SRAM (three files and their backups).
+    (*b"ZL", SaveType::Sram32k),
+    // Paper Mario: 1 Mbit FlashRAM.
+    (*b"MQ", SaveType::Flash1m),
 ];
 
 /// The save chip of the cartridge whose header has `unique`.

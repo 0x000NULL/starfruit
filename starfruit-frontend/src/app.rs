@@ -135,6 +135,11 @@ impl Session {
             t => t,
         };
         println!("cartridge: {game} [{}]", console.code());
+        // the file is named for the chip: .eep, .sra or .fla
+        let save = match console.n64.sys.save_type.extension() {
+            "" => save,
+            ext => save.with_extension(ext),
+        };
         if let Some(dir) = save.parent()
             && let Err(e) = std::fs::create_dir_all(dir)
         {
@@ -1527,7 +1532,7 @@ mod tests {
         s.runner.clear();
         s.step();
         s.reset();
-        assert_eq!(s.runner.with(|c| c.n64.sys.pad), crate::input::A, "the controller stays across a reset");
+        assert_eq!(s.runner.with(|c| c.n64.sys.ports[0].buttons), crate::input::A, "the controller stays across a reset");
         let save = s.saves.path().to_path_buf();
         assert!(save.is_file(), "the reset wrote the save first");
         assert!(save.starts_with(dir.join("saves")), "{}", save.display());
@@ -1603,7 +1608,7 @@ mod tests {
         app.render_game(1280, 800, false);
         let held = UiInput { down: vec![minifb::Key::X, minifb::Key::Left], ..UiInput::default() };
         app.update_game(&held, false).unwrap();
-        let pad = |app: &mut App| app.session.as_mut().unwrap().runner.with(|c| (c.n64.sys.pad, c.n64.sys.stick));
+        let pad = |app: &mut App| app.session.as_mut().unwrap().runner.with(|c| (c.n64.sys.ports[0].buttons, c.n64.sys.ports[0].stick));
         assert_eq!(pad(&mut app), (crate::input::A, (-80, 0)), "X is A, the left arrow pushes the stick");
         app.handle_outcome(Outcome::Pause, Instant::now());
         app.update_game(&held, false).unwrap();

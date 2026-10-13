@@ -159,6 +159,23 @@ libdragon logs its own estimate of the rate (31995 Hz for 32000 asked), not the 
 at (48681812 / 1521 = 32006.45 Hz); the gate checks DACRATE and the divisor, and the log only
 loosely.
 
+## Saves and paks (M5)
+
+- **SRAM** (Ocarina of Time): 32 KiB at 0800_0000h, mirrored every 32 KiB, read and written by PI
+  DMA or word I/O. The file is `<stem>.sra`.
+- **FlashRAM** (Paper Mario): one Matsushita MN63F8MPN, byte addressed (silicon ID 1111_8001h
+  0032_00F1h). n64brew lists several chips; this one has no double-write quirks, and the
+  Macronix ones are word addressed. Erase and program finish at once: the first status read
+  after one shows WSM_READY with the OK bit. On the MN63F8MPN, writes to the page buffer only
+  clear bits, and any write in Status mode clears the OK bits. The file is `<stem>.fla`.
+- **Ports:** controller 1 is plugged in at power-on, 2-4 are not (no device on the joybus).
+- **The Controller Pak** is an OEM pak, one bank: 8000h and above read zero and ignore writes.
+  A blank pak is all zeroes, so a game sees it unformatted.
+- **The Rumble Pak** follows n64brew's map: unlock with 80h at 8000h; the motor is bit 0 at
+  C000h. `N64::rumble(port)` reports it.
+- A pak plugged in reads as status 3 on the next Info and is not accessible until then; a pak
+  that is absent, or an address whose checksum is wrong, answers zeroes and a complemented CRC.
+
 ## Exit titles
 
 Carts in `STARFRUIT_ROMS` (sha1s in its MANIFEST). "Boots": the IPL3 accepts the seed and

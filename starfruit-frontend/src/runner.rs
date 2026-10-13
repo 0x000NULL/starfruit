@@ -389,7 +389,7 @@ mod tests {
             r.next_field(WAIT).unwrap();
         }
         r.set_running(false);
-        assert_eq!(r.with(|c| (c.n64.sys.pad, c.n64.sys.stick)), (crate::input::A, (5, 6)));
+        assert_eq!(r.with(|c| (c.n64.sys.ports[0].buttons, c.n64.sys.ports[0].stick)), (crate::input::A, (5, 6)));
         r.with(|c| c.load_state(&state)).unwrap();
         r.clear();
         assert_eq!(r.queued(), 0);

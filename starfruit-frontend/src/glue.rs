@@ -41,7 +41,8 @@ pub const RESUME_SLOT: u8 = 9;
 /// The library's only system tag.
 pub const SYSTEM_N64: &str = "n64";
 
-/// The cartridge save of `rom`'s game in `saves_dir`: `<rom stem>.eep`.
+/// The cartridge save of `rom`'s game in `saves_dir`: `<rom stem>.eep`. `Session::new` swaps the
+/// extension for the chip's once the cartridge is open (`.sra` SRAM, `.fla` FlashRAM).
 pub fn save_path(saves_dir: &Path, rom: &Path) -> PathBuf {
     let stem = rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "game".into());
     saves_dir.join(format!("{stem}.eep"))
@@ -327,6 +328,8 @@ pub fn save_kind(t: SaveType) -> String {
         SaveType::None => "none",
         SaveType::Eeprom4k => "eeprom4k",
         SaveType::Eeprom16k => "eeprom16k",
+        SaveType::Sram32k => "sram32k",
+        SaveType::Flash1m => "flash1m",
     }
     .to_string()
 }
@@ -336,6 +339,8 @@ pub fn save_name(save: &str) -> &'static str {
     match save {
         "eeprom4k" => "4 Kbit EEPROM",
         "eeprom16k" => "16 Kbit EEPROM",
+        "sram32k" => "256 Kbit SRAM",
+        "flash1m" => "1 Mbit FlashRAM",
         _ => "no save",
     }
 }
@@ -576,11 +581,15 @@ pub mod tests {
         let s = c.save_state();
         c.n64.set_pad(0, (0, 0));
         c.load_state(&s).unwrap();
-        assert_eq!((c.n64.sys.pad, c.n64.sys.stick), (crate::input::A, (10, -20)), "the controller as the host holds it");
+        assert_eq!(
+            (c.n64.sys.ports[0].buttons, c.n64.sys.ports[0].stick),
+            (crate::input::A, (10, -20)),
+            "the controller as the host holds it"
+        );
         write_block(&mut c, 1, 9);
         c.reset().unwrap();
         assert_eq!(c.frame_count(), 0, "a fresh boot");
-        assert_eq!(c.n64.sys.pad, crate::input::A);
+        assert_eq!(c.n64.sys.ports[0].buttons, crate::input::A);
         assert_eq!(c.n64.save_ram()[8], 9, "the save stays across a power cycle");
         assert!(c.n64.sys.save_dirty, "and is still owed to its file");
     }
@@ -630,6 +639,7 @@ pub mod tests {
         assert_eq!(bgr555(0xFF0000), 0x001F);
         assert_eq!(bgr555(0x0000FF), 0x7C00);
         assert_eq!((save_name("eeprom4k"), save_name("none")), ("4 Kbit EEPROM", "no save"));
+        assert_eq!((save_kind(SaveType::Sram32k), save_name("flash1m")), ("sram32k".to_string(), "1 Mbit FlashRAM"));
         assert_eq!(
             save_path(Path::new("D:/saves"), Path::new("E:/n64/Super Mario 64 (USA).z64")),
             PathBuf::from("D:/saves/Super Mario 64 (USA).eep")

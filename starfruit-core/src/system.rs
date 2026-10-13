@@ -242,10 +242,8 @@ pub struct System {
     next_event: u64,
     /// Set when the VI wraps to the top of a field (one frame done).
     pub frame_done: bool,
-    /// Controller 1's buttons (joybus layout: A B Z Start Up Down Left Right, -, -, L R C-U C-D
-    /// C-L C-R from bit 15), and its stick.
-    pub pad: u16,
-    pub stick: (i8, i8),
+    /// The four controller ports (`pak`); controller 1 is plugged in at power-on.
+    pub ports: [crate::pak::Port; 4],
     /// The cartridge's save chip (`savedb`) and its contents; `save_dirty` is set by every write
     /// (the frontend flushes it to disk). Not part of a save state: the chip lives on disk, and
     /// loading a state keeps it as it is.
@@ -255,6 +253,8 @@ pub struct System {
     pub save: Vec<u8>,
     #[cfg_attr(feature = "savestate", serde(skip))]
     pub save_dirty: bool,
+    /// The FlashRAM's command state (its array is `save`).
+    pub flash: crate::flash::Flash,
     /// Warned once each about hardware not yet emulated.
     pub warned: u32,
     /// PClocks the CPU's accesses stalled it since it last asked.
@@ -282,11 +282,11 @@ impl System {
             cycles: 0,
             next_event: 0,
             frame_done: false,
-            pad: 0,
-            stick: (0, 0),
+            ports: std::array::from_fn(|i| crate::pak::Port { connected: i == 0, ..Default::default() }),
             save_type: SaveType::None,
             save: Vec::new(),
             save_dirty: false,
+            flash: crate::flash::Flash::default(),
             warned: 0,
             stall: 0,
         };
@@ -887,6 +887,12 @@ impl System {
     /// A byte of cartridge space as the PI reads it.
     fn cart_byte(&self, addr: u32) -> u8 {
         match addr {
+            // The save chip on domain 2: SRAM mirrored every 32 KiB, or the FlashRAM.
+            0x0800_0000..=0x0FFF_FFFF => match self.save_type {
+                SaveType::Sram32k => self.save[addr as usize & 0x7FFF],
+                SaveType::Flash1m => self.flash.read(&self.save, addr & 0x1_FFFF),
+                _ => 0,
+            },
             ISV_BASE..=0x13FF_FFFF => self.isviewer[(addr - ISV_BASE) as usize],
             0x1000_0000..=0x1FBF_FFFF => self.cart.rom.get((addr - 0x1000_0000) as usize).copied().unwrap_or(0),
             _ => 0,
@@ -896,6 +902,15 @@ impl System {
     fn cart_write_byte(&mut self, addr: u32, v: u8) {
         if (ISV_BASE..ISV_BASE + ISV_SIZE).contains(&addr) {
             self.isviewer[(addr - ISV_BASE) as usize] = v;
+        } else if (0x0800_0000..=0x0FFF_FFFF).contains(&addr) {
+            match self.save_type {
+                SaveType::Sram32k => {
+                    self.save[addr as usize & 0x7FFF] = v;
+                    self.save_dirty = true;
+                }
+                SaveType::Flash1m => self.flash.write(addr & 0xFFFF, v),
+                _ => {}
+            }
         }
     }
 
@@ -904,6 +919,19 @@ impl System {
     }
 
     fn cart_write32(&mut self, addr: u32, v: u32) {
+        if self.save_type == SaveType::Flash1m && addr & 0xF801_0000 == 0x0801_0000 {
+            // the FlashRAM's command register
+            if self.flash.command(&mut self.save, v) {
+                self.save_dirty = true;
+            }
+            return;
+        }
+        if (0x0800_0000..=0x0FFF_FFFF).contains(&addr) {
+            for (i, b) in v.to_be_bytes().into_iter().enumerate() {
+                self.cart_write_byte(addr + i as u32, b);
+            }
+            return;
+        }
         if (ISV_BASE..ISV_BASE + ISV_SIZE).contains(&addr) {
             if addr == ISV_BASE + 0x14 {
                 let n = (v as usize).min(ISV_SIZE as usize - 0x20);
@@ -986,8 +1014,8 @@ impl System {
     /// Executes the parsed joybus frame (an SI DMA read asked for PIF RAM): the handshakes run
     /// from the last channel to the first, each from PIF RAM as it is now. A TX byte with bit 7
     /// set is skipped and with bit 6 resets its device first; the RX byte's top bits are cleared,
-    /// then bit 7 set when no device answers. Channel 0 is a standard controller; 1-3 are empty;
-    /// 4 is the cartridge's EEPROM when it has one. Paks arrive at M5.
+    /// then bit 7 set when no device answers. Channels 0-3 are the controller ports (`pak`), 4 the
+    /// cartridge's EEPROM when it has one.
     fn joybus_execute(&mut self) {
         for k in (0..self.joybus.len()).rev() {
             let (channel, at) = self.joybus[k];
@@ -1003,19 +1031,30 @@ impl System {
             let resp_at = cmd_at + tx;
             let cmd = self.pif_ram[cmd_at];
             let reply: Option<Vec<u8>> = match (channel, cmd) {
-                (0, 0x00 | 0xFF) => Some(vec![0x05, 0x00, 0x02]),
-                (0, 0x01) => {
-                    let p = self.pad.to_be_bytes();
-                    Some(vec![p[0], p[1], self.stick.0 as u8, self.stick.1 as u8])
+                (0..=3, _) if !self.ports[channel as usize].connected => None,
+                (0..=3, 0x00 | 0xFF) => Some(self.ports[channel as usize].info().to_vec()),
+                (0..=3, 0x01) => {
+                    let p = &self.ports[channel as usize];
+                    let b = p.buttons.to_be_bytes();
+                    Some(vec![b[0], b[1], p.stick.0 as u8, p.stick.1 as u8])
+                }
+                (0..=3, 0x02) => {
+                    let addr = u16::from_be_bytes([self.pif_ram[(cmd_at + 1) & 63], self.pif_ram[(cmd_at + 2) & 63]]);
+                    Some(self.ports[channel as usize].read(addr).to_vec())
+                }
+                (0..=3, 0x03) => {
+                    let addr = u16::from_be_bytes([self.pif_ram[(cmd_at + 1) & 63], self.pif_ram[(cmd_at + 2) & 63]]);
+                    let data: [u8; 32] = std::array::from_fn(|j| self.pif_ram[(cmd_at + 3 + j) & 63]);
+                    Some(vec![self.ports[channel as usize].write(addr, &data)])
                 }
                 // Channel 4, the cartridge's EEPROM (n64brew "Joybus Protocol"): Info gives 0080h
                 // (4 Kbit) or 00C0h (16 Kbit) and a status byte (bit 7: write in progress; writes
                 // complete at once here); 04h reads an 8-byte block, 05h writes one and replies
                 // 00h. A 4 Kbit chip ignores the block number's top two bits.
-                (4, 0x00 | 0xFF) if self.save_type != SaveType::None => {
+                (4, 0x00 | 0xFF) if self.save_type.is_eeprom() => {
                     Some(vec![0x00, if self.save_type == SaveType::Eeprom16k { 0xC0 } else { 0x80 }, 0x00])
                 }
-                (4, 0x04 | 0x05) if self.save_type != SaveType::None => {
+                (4, 0x04 | 0x05) if self.save_type.is_eeprom() => {
                     let blocks = self.save.len() / 8;
                     let block = self.pif_ram.get(cmd_at + 1).copied().unwrap_or(0) as usize % blocks;
                     let a = block * 8;
@@ -1238,16 +1277,16 @@ mod tests {
         sys.pif_commands();
         assert_eq!(sys.pif_ram[63], 0, "parsed");
         assert_eq!(&sys.pif_ram[4..8], &[0xFF; 4], "parsing sends nothing");
-        sys.pad = 0x1000;
-        sys.stick = (10, -5);
+        sys.ports[0].buttons = 0x1000;
+        sys.ports[0].stick = (10, -5);
         sys.joybus_execute();
         assert_eq!(&sys.pif_ram[4..8], &[0x10, 0x00, 10, 0xFB]);
-        sys.pad = 0x8000;
+        sys.ports[0].buttons = 0x8000;
         sys.joybus_execute();
         assert_eq!(&sys.pif_ram[4..6], &[0x80, 0x00], "the same frame, read again");
         // the skip bit leaves the receive space alone
         sys.pif_ram[1] |= 0x80;
-        sys.pad = 0;
+        sys.ports[0].buttons = 0;
         sys.joybus_execute();
         assert_eq!(&sys.pif_ram[4..6], &[0x80, 0x00]);
     }

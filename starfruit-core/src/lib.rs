@@ -7,6 +7,8 @@ pub mod boot;
 pub mod cart;
 pub mod cic6105;
 pub mod cpu;
+pub mod flash;
+pub mod pak;
 pub mod rdp;
 pub mod rdram;
 pub mod rsp;
@@ -131,8 +133,30 @@ impl N64 {
     /// Controller 1: buttons in the joybus layout (A B Z Start Up Down Left Right, -, -, L R C-Up
     /// C-Down C-Left C-Right from bit 15) and the stick (x right, y up).
     pub fn set_pad(&mut self, buttons: u16, stick: (i8, i8)) {
-        self.sys.pad = buttons;
-        self.sys.stick = stick;
+        self.set_port(0, buttons, stick);
+    }
+
+    /// Controller `port` (0-3): its buttons and stick, as `set_pad`.
+    pub fn set_port(&mut self, port: usize, buttons: u16, stick: (i8, i8)) {
+        let p = &mut self.sys.ports[port];
+        p.buttons = buttons;
+        p.stick = stick;
+    }
+
+    /// Plugs a controller into `port` (0-3) or pulls it out. Controller 1 is plugged in at
+    /// power-on, 2-4 are not.
+    pub fn connect(&mut self, port: usize, connected: bool) {
+        self.sys.ports[port].connected = connected;
+    }
+
+    /// Plugs `pak` into controller `port` (replacing what was there).
+    pub fn insert_pak(&mut self, port: usize, pak: pak::Pak) {
+        self.sys.ports[port].insert(pak);
+    }
+
+    /// Whether controller `port`'s Rumble Pak motor is running.
+    pub fn rumble(&self, port: usize) -> bool {
+        self.sys.ports[port].pak == pak::Pak::Rumble && self.sys.ports[port].rumble
     }
 
     /// The samples the AI played since the last call, stereo, appended to `out` (at
