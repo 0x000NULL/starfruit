@@ -3,8 +3,12 @@
 //!
 //! `--headless --frames N [--dump out.png] [--serial] <rom>`. `--bench N <rom>` measures the core's speed
 //! in one line, as the siblings' benches do: `bench <title> fields=N fps=F speed=Sx worst=Wms
-//! worst60=Wms p50=Wms p90=Wms p99=Wms p999=Wms hash=H` (worst60 and the percentiles over fields
-//! 61..N; the VI picture is taken every field, as when playing). Exit status: 0 ok, 2 error.
+//! worst60=Wms p50=Wms p90=Wms p99=Wms p999=Wms misses_q1=M misses_q2=M misses_q3=M
+//! slack_q2=Sms hash=H` (worst60 and the percentiles over fields 61..N; the VI picture is taken
+//! every field, as when playing). The misses are the frame-queue gate (2026-10-13): a
+//! 59.94 Hz presenter that lets emulation run Q fields ahead, so field i (from 0) is due at
+//! (i + Q) x 16.683 ms after emulation begins and misses if it finishes later; slack_q2 is the
+//! smallest margin at Q = 2 (negative on a miss). Exit status: 0 ok, 2 error.
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
@@ -89,10 +93,13 @@ fn bench(cli: &Cli) -> Result<()> {
     let t0 = std::time::Instant::now();
     let mut last = t0;
     let mut frame = n64.frame();
+    // When each field finished, in seconds since emulation began (the frame-queue deadlines).
+    let mut finished = Vec::with_capacity(fields as usize);
     for f in 1..=fields {
         n64.run_frame();
         frame = n64.frame();
         let now = std::time::Instant::now();
+        finished.push((now - t0).as_secs_f64());
         let dt = (now - last).as_secs_f64();
         worst = worst.max(dt);
         if f > 60 {
@@ -110,9 +117,14 @@ fn bench(cli: &Cli) -> Result<()> {
         let i = ((steady.len() as f64 * p).ceil() as usize).clamp(1, steady.len()) - 1;
         steady[i] * 1000.0
     };
+    // Field i (from 0) is due at (i + q) presenter periods (59.94 Hz) after emulation began.
+    const PERIOD: f64 = 1001.0 / 60_000.0;
+    let slack = |q: usize, i: usize, t: f64| (i + q) as f64 * PERIOD - t;
+    let misses = |q: usize| finished.iter().enumerate().filter(|&(i, &t)| slack(q, i, t) < 0.0).count();
+    let slack_q2 = finished.iter().enumerate().map(|(i, &t)| slack(2, i, t)).fold(f64::INFINITY, f64::min);
     let title = rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     println!(
-        "bench {title:?} fields={fields} fps={:.1} speed={:.2}x worst={:.2}ms worst60={:.2}ms p50={:.2}ms p90={:.2}ms p99={:.2}ms p999={:.2}ms hash={:016x}",
+        "bench {title:?} fields={fields} fps={:.1} speed={:.2}x worst={:.2}ms worst60={:.2}ms p50={:.2}ms p90={:.2}ms p99={:.2}ms p999={:.2}ms misses_q1={} misses_q2={} misses_q3={} slack_q2={:.2}ms hash={:016x}",
         fields as f64 / dt,
         fields as f64 / dt / 60.0,
         worst * 1000.0,
@@ -121,6 +133,10 @@ fn bench(cli: &Cli) -> Result<()> {
         pct(0.9),
         pct(0.99),
         pct(0.999),
+        misses(1),
+        misses(2),
+        misses(3),
+        slack_q2 * 1000.0,
         starfruit_test::frame_hash(&frame)
     );
     Ok(())

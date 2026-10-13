@@ -2,9 +2,13 @@
 # The speed bench (the classic five's scripts/bench-m8.sh, for Starfruit's fields): `starfruit
 # --bench` on each exit title, best of two runs. Each row runs from power-on for its pinned
 # number of fields and must end on its pinned frame hash (tests/golden.toml [titles]; the core is
-# deterministic, so the hash is the same on every machine). Gate, per row, on the better of its
-# two runs: p99 <= 16.7 ms (the 99th percentile field time over fields 61..N) and fps >= 59.94
-# (NTSC). worst and worst60 are reported, not gated. Until M8 this is a reading, not a gate.
+# deterministic, so the hash is the same on every machine).
+#
+# The gate is the frame queue (2026-10-13: N64 fields are lumpy, so the app runs emulation
+# up to 2 fields ahead of a 59.94 Hz display): field i (from 0) is due (i + 2) x 16.683 ms after
+# emulation begins, and a field that finishes later is a miss. Pass, per row, on the better of
+# its two runs (fewer misses, then more fps): misses_q2 = 0 and fps >= 59.94. The Q = 1 and 3
+# counts, slack_q2 (the smallest margin at Q = 2), p50/p90/p99 and worst are reported, not gated.
 #
 #   scripts/bench-m8.sh ROMS      # ROMS: the folder holding the exit carts (STARFRUIT_ROMS)
 #
@@ -27,8 +31,10 @@ rows=(
 fail=0
 for row in "${rows[@]}"; do
   IFS='|' read -r fields cart want what <<<"$row"
-  best_p99=""
+  best_miss=""
   best_fps=""
+  best_p99=""
+  best_slack=""
   for run in 1 2; do
     line=$("$starfruit" --bench "$fields" "$roms/$cart")
     echo "run $run: $line"
@@ -37,17 +43,22 @@ for row in "${rows[@]}"; do
       echo "  HASH MISMATCH ($what): got $got, want $want"
       fail=1
     fi
-    p99=$(sed -n 's/.* p99=\([0-9.]*\)ms.*/\1/p' <<<"$line")
+    miss=$(sed -n 's/.* misses_q2=\([0-9]*\) .*/\1/p' <<<"$line")
     fps=$(sed -n 's/.* fps=\([0-9.]*\) .*/\1/p' <<<"$line")
-    if [ -z "$best_p99" ] || awk -v a="$p99" -v b="$best_p99" 'BEGIN { exit !(a < b) }'; then
-      best_p99=$p99
+    p99=$(sed -n 's/.* p99=\([0-9.]*\)ms.*/\1/p' <<<"$line")
+    slack=$(sed -n 's/.* slack_q2=\(-*[0-9.]*\)ms.*/\1/p' <<<"$line")
+    if [ -z "$best_miss" ] || [ "$miss" -lt "$best_miss" ] ||
+      { [ "$miss" -eq "$best_miss" ] && awk -v a="$fps" -v b="$best_fps" 'BEGIN { exit !(a > b) }'; }; then
+      best_miss=$miss
       best_fps=$fps
+      best_p99=$p99
+      best_slack=$slack
     fi
   done
-  if awk -v p="$best_p99" -v f="$best_fps" 'BEGIN { exit !(p <= 16.7 && f >= 59.94) }'; then
-    echo "  PASS  $what: p99 ${best_p99}ms, ${best_fps} fps"
+  if [ "$best_miss" -eq 0 ] && awk -v f="$best_fps" 'BEGIN { exit !(f >= 59.94) }'; then
+    echo "  PASS  $what: 0 misses at Q=2 (slack ${best_slack}ms), ${best_fps} fps, p99 ${best_p99}ms"
   else
-    echo "  FAIL  $what: p99 ${best_p99}ms, ${best_fps} fps (gate: p99 <= 16.7ms, fps >= 59.94)"
+    echo "  FAIL  $what: ${best_miss} misses at Q=2 (slack ${best_slack}ms), ${best_fps} fps (gate: 0 misses at Q=2, fps >= 59.94)"
     fail=1
   fi
 done
