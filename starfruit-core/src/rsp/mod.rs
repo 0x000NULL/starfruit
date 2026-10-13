@@ -203,25 +203,29 @@ impl Rsp {
             self.branch = None;
         }
         let (irq, event) = (sys.irq(), sys.next_event());
+        // Each cycle adds 2 to the debt and an instruction runs when it reaches 3, so the debt
+        // is below 3 between cycles and the next instruction is 2 cycles away from debt 0, 1
+        // from 1 or 2: step from instruction to instruction, the clock exact at each.
         let mut i = 0;
-        while i < cycles {
-            i += 1;
-            sys.cycles += 1;
-            // At most one RSP instruction per CPU cycle: the debt is below 3 after each.
-            self.debt += 2;
-            if self.debt >= 3 {
-                self.debt -= 3;
-                self.step(sys);
-                if sys.sp.status & SP_HALTED != 0 {
-                    self.debt = 0;
-                    break;
-                }
-                if sys.irq() != irq || sys.next_event() != event {
-                    break;
-                }
+        loop {
+            let k = if self.debt == 0 { 2 } else { 1 };
+            if i + k > cycles {
+                self.debt += 2 * (cycles - i);
+                sys.cycles += cycles - i;
+                return cycles;
+            }
+            i += k;
+            sys.cycles += k;
+            self.debt = self.debt + 2 * k - 3;
+            self.step(sys);
+            if sys.sp.status & SP_HALTED != 0 {
+                self.debt = 0;
+                return i;
+            }
+            if sys.irq() != irq || sys.next_event() != event {
+                return i;
             }
         }
-        i
     }
 
     /// Decodes IMEM again after a write into it.
