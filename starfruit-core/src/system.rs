@@ -124,6 +124,9 @@ pub struct Sp {
     /// Set when the CPU writes SP_PC: the RSP drops a pending branch.
     pub pc_written: bool,
     pub busy_until: u64,
+    /// False after any write into IMEM: the RSP decodes IMEM again before its next instruction.
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    pub imem_clean: bool,
 }
 
 impl Default for Sp {
@@ -139,6 +142,7 @@ impl Default for Sp {
             pc: 0,
             pc_written: false,
             busy_until: 0,
+            imem_clean: false,
         }
     }
 }
@@ -436,6 +440,9 @@ impl System {
             0x040 if addr < 0x0404_0000 => {
                 let a = (addr & 0x1FFC) as usize;
                 self.sp.mem[a..a + 4].copy_from_slice(&v.to_be_bytes());
+                if a >= 0x1000 {
+                    self.sp.imem_clean = false;
+                }
             }
             0x040 if addr & 0xF_0000 == 0x4_0000 => self.sp_write(off & 0x1F, v),
             0x040 if addr & 0xF_0000 == 0x8_0000 => {
@@ -658,6 +665,9 @@ impl System {
         let count = ((len_reg >> 12) & 0xFF) + 1;
         let skip = (len_reg >> 20) & 0xFF8;
         let bank = self.sp.mem_addr & 0x1000;
+        if bank != 0 && !to_rdram {
+            self.sp.imem_clean = false;
+        }
         let mut mem = self.sp.mem_addr & 0xFF8;
         let mut dram = self.sp.dram_addr;
         for _ in 0..count {

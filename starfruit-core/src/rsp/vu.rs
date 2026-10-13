@@ -74,13 +74,9 @@ fn clamp_hi(acc: i64) -> u16 {
 /// FFFFh by sign.
 #[inline]
 fn clamp_lo(acc: i64) -> u16 {
-    if acc >= 0 {
-        if acc & !0x7FFF_FFFF != 0 { 0xFFFF } else { acc as u16 }
-    } else if !acc & !0x7FFF_FFFF != 0 {
-        0
-    } else {
-        acc as u16
-    }
+    // Written as selects, not branches: the lanes' signs are data, and mispredicts dominated.
+    let saturated = if acc < 0 { 0 } else { 0xFFFF };
+    if acc == acc as i32 as i64 { acc as u16 } else { saturated }
 }
 
 /// VMULQ/VMACQ's output: bits 32..17 clamped, the low nibble cleared.
@@ -157,14 +153,14 @@ impl Vu {
         }
     }
 
-    fn compute(&mut self, op: u32) {
+    pub(crate) fn compute(&mut self, op: u32) {
         let e = ((op >> 21) & 15) as usize;
         let vt = ((op >> 16) & 31) as usize;
         let vs = ((op >> 11) & 31) as usize;
         let vd = ((op >> 6) & 31) as usize;
         let funct = op & 0x3F;
         let s = self.v[vs];
-        let t: [u16; 8] = std::array::from_fn(|i| self.v[vt][BROADCAST[e][i]]);
+        let t: [u16; 8] = if e < 2 { self.v[vt] } else { std::array::from_fn(|i| self.v[vt][BROADCAST[e][i]]) };
         let mut d = [0u16; 8];
         match funct {
             // Multiplies: a = vs, b = vt.
@@ -172,7 +168,7 @@ impl Vu {
                 let accumulate = funct & 8 != 0;
                 let unsigned = funct & 1 != 0;
                 for i in 0..8 {
-                    let p = (s[i] as i16 as i64) * (t[i] as i16 as i64) * 2;
+                    let p = (s[i] as i16 as i32 * t[i] as i16 as i32) as i64 * 2;
                     let a = wrap48(if accumulate { sext48(self.acc[i]) + p } else { p + 0x8000 });
                     d[i] = if unsigned {
                         if a < 0 {
@@ -198,7 +194,7 @@ impl Vu {
             }
             0x05 | 0x0D => {
                 for i in 0..8 {
-                    let p = (s[i] as i16 as i64) * (t[i] as i64);
+                    let p = (s[i] as i16 as i32 * t[i] as i32) as i64;
                     let a = wrap48(if funct == 0x0D { sext48(self.acc[i]) + p } else { p });
                     d[i] = clamp_hi(a);
                     self.acc[i] = a as u64 & ACC_MASK;
@@ -206,7 +202,7 @@ impl Vu {
             }
             0x06 | 0x0E => {
                 for i in 0..8 {
-                    let p = (s[i] as i64) * (t[i] as i16 as i64);
+                    let p = (s[i] as i32 * t[i] as i16 as i32) as i64;
                     let a = wrap48(if funct == 0x0E { sext48(self.acc[i]) + p } else { p });
                     d[i] = clamp_lo(a);
                     self.acc[i] = a as u64 & ACC_MASK;
@@ -214,7 +210,7 @@ impl Vu {
             }
             0x07 | 0x0F => {
                 for i in 0..8 {
-                    let p = ((s[i] as i16 as i64) * (t[i] as i16 as i64)) << 16;
+                    let p = ((s[i] as i16 as i32 * t[i] as i16 as i32) as i64) << 16;
                     let a = wrap48(if funct == 0x0F { sext48(self.acc[i]) + p } else { p });
                     d[i] = clamp_hi(a);
                     self.acc[i] = a as u64 & ACC_MASK;
