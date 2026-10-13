@@ -102,11 +102,41 @@ pub struct Ri {
     pub regs: [u32; 8],
 }
 
+/// One AI DMA buffer: where it was read from, its length in bytes, and the CPU cycle its last
+/// sample leaves the DAC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "savestate", derive(serde::Serialize, serde::Deserialize))]
+pub struct AiBuf {
+    pub addr: u32,
+    pub len: u32,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// The Audio Interface (n64brew "Audio Interface"): a DMA straight into the DAC, double
+/// buffered: one buffer playing, one pending. The interrupt is raised when a buffer starts.
 #[derive(Clone, Default)]
 #[cfg_attr(feature = "savestate", derive(serde::Serialize, serde::Deserialize))]
 pub struct Ai {
-    /// DRAM_ADDR, LENGTH, CONTROL, STATUS, DACRATE, BITRATE, as written.
-    pub regs: [u32; 6],
+    /// AI_DRAM_ADDR as written: where the next buffer is read from.
+    pub dram_addr: u32,
+    /// AI_CONTROL bit 0: the DMA plays queued buffers.
+    pub enabled: bool,
+    /// AI_DACRATE (13:0): a sample every DACRATE + 1 VI clocks.
+    pub dacrate: u32,
+    pub bitrate: u32,
+    pub playing: Option<AiBuf>,
+    pub pending: Option<AiBuf>,
+    /// The delayed-carry bug: the last buffer ended on an 8 KiB boundary, so the next one is read
+    /// 2000h further on.
+    pub carry: bool,
+    /// The fraction of a cycle the last buffer's end carried (in 1/vi_hz cycles), so buffers
+    /// played back to back never drift from the VI clock.
+    pub frac: u64,
+    /// The samples played since the frontend last took them (stereo, as the DAC gets them), and
+    /// the rate each run of them plays at. Not part of a save state.
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    pub out: Vec<[i16; 2]>,
 }
 
 #[derive(Clone)]
@@ -298,7 +328,8 @@ impl System {
 
     fn reschedule(&mut self) {
         let mut next = self.vi.next_line;
-        for t in [self.pi.busy_until, self.si.busy_until, self.sp.busy_until] {
+        let ai = self.ai.playing.map_or(0, |b| b.end);
+        for t in [self.pi.busy_until, self.si.busy_until, self.sp.busy_until, ai] {
             if t != 0 && t < next {
                 next = t;
             }
@@ -323,11 +354,74 @@ impl System {
         if self.sp.busy_until != 0 && now >= self.sp.busy_until {
             self.sp.busy_until = 0;
         }
+        while let Some(b) = self.ai.playing
+            && now >= b.end
+        {
+            self.ai.playing = None;
+            self.ai_next(b.end);
+        }
         while now >= self.vi.next_line {
             self.advance_line();
             self.vi_line();
         }
         self.reschedule();
+    }
+
+    /// The VI clock of this console (NTSC, PAL or MPAL by the cartridge's region).
+    pub fn vi_hz(&self) -> u64 {
+        match crate::boot::tv_type(&self.cart) {
+            0 => VI_HZ_PAL,
+            2 => VI_HZ_MPAL,
+            _ => VI_HZ_NTSC,
+        }
+    }
+
+    /// The rate the AI plays at: the VI clock over DACRATE + 1 (n64brew), in Hz.
+    pub fn ai_rate(&self) -> f64 {
+        self.vi_hz() as f64 / (self.ai.dacrate + 1) as f64
+    }
+
+    /// Starts the pending buffer at `at` (the cycle the last one ended, or now), if the DMA is
+    /// on and nothing is playing: its samples go to the DAC (`ai.out`) and the interrupt is
+    /// raised, as the AI does when a buffer starts.
+    fn ai_next(&mut self, at: u64) {
+        if self.ai.playing.is_some() || !self.ai.enabled {
+            return;
+        }
+        let Some(mut b) = self.ai.pending.take() else { return };
+        if std::mem::take(&mut self.ai.carry) {
+            b.addr = (b.addr + 0x2000) & 0xFF_FFF8;
+        }
+        let frames = (b.len / 4) as u64;
+        for k in 0..frames as u32 {
+            let a = b.addr + k * 4;
+            let w = [self.dram_byte(a), self.dram_byte(a + 1), self.dram_byte(a + 2), self.dram_byte(a + 3)];
+            self.ai.out.push([i16::from_be_bytes([w[0], w[1]]), i16::from_be_bytes([w[2], w[3]])]);
+        }
+        // frames x (DACRATE + 1) VI clocks, in CPU cycles, the remainder carried
+        let vi = self.vi_hz();
+        let num = frames * (self.ai.dacrate as u64 + 1) * CPU_HZ + self.ai.frac;
+        b.start = at;
+        b.end = at + (num / vi).max(1);
+        self.ai.frac = num % vi;
+        self.ai.carry = (b.addr + b.len) & 0x1FFF == 0;
+        self.ai.playing = Some(b);
+        self.raise(intr::AI);
+    }
+
+    /// AI_LENGTH as read: the bytes of the playing buffer not yet played.
+    fn ai_length(&self) -> u32 {
+        let Some(b) = self.ai.playing else { return 0 };
+        let vi = self.vi_hz() as u128;
+        let played = (self.cycles.saturating_sub(b.start) as u128 * vi / ((self.ai.dacrate as u128 + 1) * CPU_HZ as u128)) as u32;
+        b.len.saturating_sub(played * 4)
+    }
+
+    /// AI_STATUS: FULL (bits 31 and 0) with a buffer pending, BUSY (30) with one playing,
+    /// ENABLED (25), and the bits n64brew shows set (24, 20).
+    fn ai_status(&self) -> u32 {
+        let full = self.ai.pending.is_some() as u32;
+        full << 31 | (self.ai.playing.is_some() as u32) << 30 | (self.ai.enabled as u32) << 25 | 1 << 24 | 1 << 20 | full
     }
 
     /// The VI advances one line (two half-lines); past V_TOTAL it starts the next field
@@ -450,10 +544,10 @@ impl System {
                 let i = (off >> 2) as usize;
                 if i < self.vi.regs.len() { self.vi.regs[i] } else { 0 }
             }
+            // Every register but AI_STATUS reads as AI_LENGTH (n64brew).
             0x045 => match off & 0x1F {
-                0x04 => 0,
-                0x0C => 0,
-                _ => 0,
+                0x0C => self.ai_status(),
+                _ => self.ai_length(),
             },
             0x046 => match off {
                 0x00 => self.pi.dram_addr,
@@ -548,13 +642,28 @@ impl System {
                     self.vi.regs[i] = v;
                 }
             }
-            0x045 => {
-                let i = ((off >> 2) as usize).min(5);
-                self.ai.regs[i] = v;
-                if i == 3 {
-                    self.mi.intr &= !intr::AI;
+            0x045 => match off & 0x1F {
+                0x00 => self.ai.dram_addr = v & 0xFF_FFF8,
+                // A buffer is queued (dropped while two are queued already) and starts at once
+                // if nothing is playing.
+                0x04 => {
+                    let len = v & 0x3_FFF8;
+                    if len != 0 && self.ai.pending.is_none() {
+                        self.ai.pending = Some(AiBuf { addr: self.ai.dram_addr, len, start: 0, end: 0 });
+                        self.ai_next(self.cycles);
+                        self.reschedule();
+                    }
                 }
-            }
+                0x08 => {
+                    self.ai.enabled = v & 1 != 0;
+                    self.ai_next(self.cycles);
+                    self.reschedule();
+                }
+                0x0C => self.mi.intr &= !intr::AI,
+                0x10 => self.ai.dacrate = v & 0x3FFF,
+                0x14 => self.ai.bitrate = v & 0xF,
+                _ => {}
+            },
             0x046 => match off {
                 0x00 => self.pi.dram_addr = v & 0xFF_FFFE,
                 0x04 => self.pi.cart_addr = v & !1,

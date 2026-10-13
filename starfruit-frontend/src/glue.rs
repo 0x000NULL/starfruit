@@ -1,5 +1,5 @@
 //! How `starfruit_core` plugs into the generic frontend traits: [`Console`] (the machine plus
-//! the host's controller, the picture and the silence the core makes until M4), the slot and
+//! the host's controller, the picture and the AI's sound at `config::AUDIO_RATE`, `sound`), the slot and
 //! save traits through [`Machine`], and the library's [`N64Platform`].
 //!
 //! The N64's frame has the VI's size (320x237, 640x480 and so on). The game window stretches it
@@ -27,7 +27,8 @@ pub const PIC_H: usize = 192;
 /// starfruit-core's save-state format. `N64::save_state` is bincode of the machine with no
 /// version field of its own, so the frontend's slot header carries this number: raise it whenever
 /// the core's state layout changes, so older slots are listed as an older version, not loaded.
-pub const STATE_VERSION: u32 = 1;
+/// 2: the AI became a real double-buffered DMA (M4).
+pub const STATE_VERSION: u32 = 2;
 
 /// Starfruit's slot files: `STFR`, [`STATE_VERSION`], a 256x192 BGR555 picture (the frame).
 pub const N64_SLOTS: SlotFormat =
@@ -63,8 +64,12 @@ pub struct Console {
     frame: Vec<u32>,
     frame_w: usize,
     frame_h: usize,
-    /// Audio owed for the fields run so far, in sample frames (the fraction carried).
-    audio_owed: f64,
+    /// The AI's sound read out at `config::AUDIO_RATE`, and what is ready for `drain_audio`.
+    sound: crate::sound::Sound,
+    audio: Vec<[i16; 2]>,
+    played: Vec<[i16; 2]>,
+    /// The machine's cycle count when the sound was last read out.
+    sound_at: u64,
 }
 
 impl Console {
@@ -77,7 +82,10 @@ impl Console {
             frame: Vec::new(),
             frame_w: 0,
             frame_h: 0,
-            audio_owed: 0.0,
+            sound: crate::sound::Sound::default(),
+            audio: Vec::new(),
+            played: Vec::new(),
+            sound_at: 0,
         };
         c.refresh_frame();
         c
@@ -92,7 +100,7 @@ impl Console {
     /// Runs one field and takes its picture.
     pub fn run_frame(&mut self) {
         self.n64.run_frame();
-        self.audio_owed += crate::config::AUDIO_RATE as f64 / crate::config::fps(self.pal());
+        self.read_sound();
         self.refresh_frame();
     }
 
@@ -129,11 +137,28 @@ impl Console {
     }
 
     /// Audio made since the last call, stereo frames at `config::AUDIO_RATE`, appended to `out`:
-    /// silence of the emulated length until M4 brings the AI's DMA.
+    /// exactly as many as the emulated time that passed (`sound`).
     pub fn drain_audio(&mut self, out: &mut Vec<[i16; 2]>) {
-        let n = self.audio_owed.floor();
-        self.audio_owed -= n;
-        out.extend(std::iter::repeat_n([0i16; 2], n as usize));
+        out.append(&mut self.audio);
+    }
+
+    /// What the AI played since the last read-out, as `config::AUDIO_RATE` frames for the
+    /// emulated time since.
+    fn read_sound(&mut self) {
+        self.played.clear();
+        self.n64.drain_audio(&mut self.played);
+        let now = self.n64.sys.cycles;
+        let secs = now.saturating_sub(self.sound_at) as f64 / starfruit_core::system::CPU_HZ as f64;
+        self.sound_at = now;
+        let rate = self.n64.audio_rate();
+        self.sound.run(&self.played, rate, secs, crate::config::AUDIO_RATE as f64, &mut self.audio);
+    }
+
+    /// The sound starts over with the machine (a reset, a state load).
+    fn restart_sound(&mut self) {
+        self.sound.clear();
+        self.audio.clear();
+        self.sound_at = self.n64.sys.cycles;
     }
 
     /// Power cycle: the same cartridge booted afresh; the save (contents and dirty flag) and the
@@ -144,6 +169,7 @@ impl Console {
         n64.set_save_ram(self.n64.save_ram());
         n64.sys.save_dirty = self.n64.sys.save_dirty;
         self.n64 = n64;
+        self.restart_sound();
         self.apply_pad();
         self.refresh_frame();
         Ok(())
@@ -161,6 +187,7 @@ impl Console {
     /// it), the host's controller is re-applied and the picture is the state's.
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         self.n64.load_state(data).map_err(|e| e.0)?;
+        self.restart_sound();
         self.apply_pad();
         self.refresh_frame();
         Ok(())
@@ -554,15 +581,41 @@ pub mod tests {
 
     #[test]
     fn audio_has_the_emulated_length() {
+        // hello.z64 never starts the AI: silence, as long as the emulated time
         let mut c = console();
         let mut out = Vec::new();
         for _ in 0..60 {
             c.run_frame();
             c.drain_audio(&mut out);
         }
-        let want = 60.0 * crate::config::AUDIO_RATE as f64 / crate::config::fps(false);
+        let want = c.n64.sys.cycles as f64 * crate::config::AUDIO_RATE as f64 / starfruit_core::system::CPU_HZ as f64;
         assert!((out.len() as f64 - want).abs() <= 1.0, "{} vs {want}", out.len());
-        assert!(out.iter().all(|s| *s == [0, 0]), "silence until M4");
+        assert!(out.iter().all(|s| *s == [0, 0]));
+    }
+
+    /// Starfruit's audiotest.z64 (tests/roms) plays a sawtooth through the AI: the frontend's
+    /// sound is that stream at 44.1 kHz, as long as the emulated time over a long run, with the
+    /// FIFO never more than about a buffer behind (no drift).
+    #[test]
+    fn the_ai_stream_keeps_the_emulated_time() {
+        let dir = temp_dir("audiotest");
+        let rom = dir.join("audiotest.z64");
+        fs::write(&rom, include_bytes!("../../tests/roms/bin/audiotest.z64")).unwrap();
+        let mut c = Console::open(&rom).unwrap();
+        let mut out = Vec::new();
+        for field in 1..=1800 {
+            c.run_frame();
+            c.drain_audio(&mut out);
+            assert!(c.sound.behind() <= 2 * 1272 + 2, "field {field}: {} AI frames behind", c.sound.behind());
+        }
+        let want = c.n64.sys.cycles as f64 * crate::config::AUDIO_RATE as f64 / starfruit_core::system::CPU_HZ as f64;
+        assert!((out.len() as f64 - want).abs() <= 1.0, "{} vs {want}", out.len());
+        assert_eq!(c.sound.dropped, 0);
+        // the sawtooth rises 1021 a frame at 32006 Hz: at 44.1 kHz about 741 a frame, wrapping
+        let steps: Vec<i32> = out[out.len() - 1000..].windows(2).map(|w| (w[1][0] as i32 - w[0][0] as i32).rem_euclid(65536)).collect();
+        let rising = steps.iter().filter(|&&d| (700..=780).contains(&d)).count();
+        assert!(rising > 950, "{rising} of 999 steps are the sawtooth's");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

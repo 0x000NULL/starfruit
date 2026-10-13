@@ -1374,6 +1374,54 @@ mod tests {
         }
     }
 
+    /// The sound stays on the presenter's clock over a long run (the M4 check):
+    /// each refresh plays the shown field's frames (as many as its emulated time, measured on
+    /// audiotest.z64), the DAC drains at its real rate, and the presenter's period is the
+    /// audio-clocked pacing's (`pace`). Over an hour the ring stays near its target: the
+    /// presenter settles on the machine's own field rate and nothing drifts.
+    #[test]
+    fn audio_holds_the_presenter_clock() {
+        let dir = temp_dir("app-clock");
+        let rom = dir.join("audiotest.z64");
+        std::fs::write(&rom, include_bytes!("../../tests/roms/bin/audiotest.z64")).unwrap();
+        let mut c = Console::open(&rom).unwrap();
+        let mut per_field = Vec::new();
+        let mut out = Vec::new();
+        for _ in 0..240 {
+            c.run_frame();
+            out.clear();
+            c.drain_audio(&mut out);
+            per_field.push(out.len());
+        }
+        let per_field = &per_field[120..]; // steady play
+        let rate = config::AUDIO_RATE as f64;
+        let target = (config::AUDIO_BUFFERING.target_secs * rate) as usize;
+        let base = config::frame_period(false);
+        let hour = (3600.0 * config::fps(false)) as usize;
+        // the ring's lowest and highest fill over the hour (after the first ten seconds), with the
+        // fields' sound scaled by `k`
+        let run = |k: f64| {
+            let (mut fill, mut min, mut max) = (target as f64, f64::MAX, 0f64);
+            for i in 0..hour {
+                fill += per_field[i % per_field.len()] as f64 * k;
+                let period = paced_period(base, fill.max(0.0) as usize, target, AUDIO_PACE_MAX_ADJUST);
+                fill -= rate * period.as_secs_f64();
+                if i > 600 {
+                    min = min.min(fill);
+                    max = max.max(fill);
+                }
+            }
+            (min, max)
+        };
+        let field = per_field.iter().max().copied().unwrap() as f64;
+        let near = |(min, max): (f64, f64)| min > target as f64 - 2.0 * field && max < target as f64 + 2.0 * field;
+        // one field's frames either side of the target
+        assert!(near(run(1.0)), "fill {:?} around {target}", run(1.0));
+        // the check bites: sound 3 % faster than the clock (beyond the pacing's 2 %) runs away
+        assert!(!near(run(1.03)), "a 3 % drift is caught");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn titles_come_from_the_file_name() {
         assert_eq!(game_title(Path::new("C:/Games/Super Mario 64 (USA).z64")), "Super Mario 64");

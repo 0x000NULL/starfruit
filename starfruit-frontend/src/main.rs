@@ -43,6 +43,7 @@ mod render_tests;
 mod runner;
 mod screens;
 mod settings;
+mod sound;
 mod window;
 
 // the generic half of the frontend (fruit-basket), under the module names Crabapple uses

@@ -135,6 +135,17 @@ impl N64 {
         self.sys.stick = stick;
     }
 
+    /// The samples the AI played since the last call, stereo, appended to `out` (at
+    /// [`N64::audio_rate`]).
+    pub fn drain_audio(&mut self, out: &mut Vec<[i16; 2]>) {
+        out.append(&mut self.sys.ai.out);
+    }
+
+    /// The AI's sample rate now, in Hz (the VI clock over AI_DACRATE + 1).
+    pub fn audio_rate(&self) -> f64 {
+        self.sys.ai_rate()
+    }
+
     /// Whether this is the reference interpreter.
     pub fn reference(&self) -> bool {
         self.reference

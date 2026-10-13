@@ -11,6 +11,7 @@ Every test ROM and title Starfruit runs, with its result. CI runs the suite on e
 | krom CPUTest (PeterLemon/N64 @ 7085543): CPU, CP0, CP1, Exceptions, 114 ROMs | `starfruit-test/tests/krom_cpu.rs` (read from the PASS/FAIL words they draw) | **pass**: 78 pass; 16 show one FAIL each, their Status row (below); 3 excluded (below); 17 only display values: goldens in `tests/golden.toml`, approved 2026-10-13 |
 | Thar0/N64-CPU-Tests (hardware-recorded states, 30 files) | `starfruit-test/tests/thar0.rs` | **pass**: every file byte-exact, `mult` included; `div` compared on its 11 records with valid operands (below) |
 | nemu64-test (built from source @ 9a8b9f7, base set: 4637 checks in 1040 tests) | `starfruit-test/tests/nemu64.rs` | **pass**: runs to its summary in 134 fields; 293 tests fail, every one under a documented exclusion (below), none of them CPU, COP0, TLB or COP1 |
+| `tests/roms/bin/audiotest.z64` (Starfruit's, M4) | `starfruit-test/tests/audio.rs`, `starfruit-frontend` `glue` and `app` tests | **pass**: every sample of its stream in order at 48681812 / 1521 Hz, no drift over 3600 fields, the frontend's stream holds the presenter clock for a simulated hour |
 | n64-vi-imagesize, tex_sampling_rom | `suites.rs` (pins) | fetched; used from M2 (RDP) and M7 (VI) |
 
 ### Documented exclusions
@@ -137,6 +138,20 @@ every gate in both modes, and `tests/titles.rs` runs both in lockstep. A marked 
 the batch (one per DP run) whose draws may write it, from the draw's first row to its last pixel,
 and an access waits only for that batch: Ocarina of Time reads its Z buffer's first pixel from
 the CPU each frame (12C700h), which waits for the draws reaching row 0, not the whole frame.
+
+## Audio (M4)
+
+The AI is modelled as n64brew describes it: a DMA from RDRAM into the DAC with two buffers, the
+interrupt raised when a buffer starts playing, the rate the VI clock over DACRATE + 1 (NTSC
+48681812 Hz, PAL 49656530, MPAL 48628316). A buffer's samples are handed to the frontend whole
+when it starts; its end falls frames x (DACRATE + 1) VI clocks later, counted in CPU cycles with
+the remainder carried. AI_LENGTH reads the bytes still to play, interpolated from the cycle count.
+The delayed-carry bug is kept: when a buffer ends on an 8 KiB boundary, the next buffer is read
+2000h further on (games align their buffers to avoid it). BITRATE is stored and has no effect.
+
+libdragon logs its own estimate of the rate (31995 Hz for 32000 asked), not the rate the DAC runs
+at (48681812 / 1521 = 32006.45 Hz); the gate checks DACRATE and the divisor, and the log only
+loosely.
 
 ## Exit titles
 
