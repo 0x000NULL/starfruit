@@ -1,9 +1,19 @@
-//! COP0, the system control coprocessor (psx-spx "COP0 - Register Summary", "Exception Handling").
+//! COP0, the system control coprocessor (VR4300 user's manual chapters 5 and 6).
 
-/// An exception and its CAUSE.ExcCode.
+/// An exception and its Cause.ExcCode (manual Table 6-2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exc {
     Int,
+    /// TLB modification: a store through a clean (D = 0) entry.
+    Mod,
+    /// TLB miss or invalid entry on a load or fetch (`refill`: no entry matched, so with EXL clear
+    /// the refill vector is used).
+    TlbL {
+        refill: bool,
+    },
+    TlbS {
+        refill: bool,
+    },
     AdEL,
     AdES,
     Ibe,
@@ -11,90 +21,219 @@ pub enum Exc {
     Syscall,
     Break,
     Ri,
-    /// Coprocessor unusable, with the coprocessor number (CAUSE.CE).
+    /// Coprocessor unusable, with the coprocessor number (Cause.CE).
     CpU(u32),
     Ov,
+    Tr,
+    Fpe,
+    Watch,
 }
 
 impl Exc {
-    pub fn code(self) -> u32 {
+    pub fn code(self) -> u64 {
         match self {
-            Exc::Int => 0x00,
-            Exc::AdEL => 0x04,
-            Exc::AdES => 0x05,
-            Exc::Ibe => 0x06,
-            Exc::Dbe => 0x07,
-            Exc::Syscall => 0x08,
-            Exc::Break => 0x09,
-            Exc::Ri => 0x0A,
-            Exc::CpU(_) => 0x0B,
-            Exc::Ov => 0x0C,
+            Exc::Int => 0,
+            Exc::Mod => 1,
+            Exc::TlbL { .. } => 2,
+            Exc::TlbS { .. } => 3,
+            Exc::AdEL => 4,
+            Exc::AdES => 5,
+            Exc::Ibe => 6,
+            Exc::Dbe => 7,
+            Exc::Syscall => 8,
+            Exc::Break => 9,
+            Exc::Ri => 10,
+            Exc::CpU(_) => 11,
+            Exc::Ov => 12,
+            Exc::Tr => 13,
+            Exc::Fpe => 15,
+            Exc::Watch => 23,
         }
+    }
+
+    /// Exceptions that report the faulting virtual address in BadVAddr (and, for the TLB ones,
+    /// Context, XContext and EntryHi).
+    pub fn has_badvaddr(self) -> bool {
+        matches!(self, Exc::Mod | Exc::TlbL { .. } | Exc::TlbS { .. } | Exc::AdEL | Exc::AdES)
+    }
+
+    pub fn is_tlb(self) -> bool {
+        matches!(self, Exc::Mod | Exc::TlbL { .. } | Exc::TlbS { .. })
     }
 }
 
-pub const SR_IEC: u32 = 1 << 0;
-pub const SR_KUC: u32 = 1 << 1;
-pub const SR_ISC: u32 = 1 << 16;
-pub const SR_BEV: u32 = 1 << 22;
-/// SR bits that read back 0 (6-7, 20-21, 23-27).
-const SR_ZERO: u32 = 0xC0 | 0x30_0000 | 0x0F80_0000;
-pub const CAUSE_BD: u32 = 1 << 31;
-pub const CAUSE_BT: u32 = 1 << 30;
-const CAUSE_CE: u32 = 3 << 28;
-/// CAUSE bit 10: the interrupt controller's line.
-pub const CAUSE_IP2: u32 = 1 << 10;
-/// PRID of the CXD8606CQ (psx-spx).
-pub const PRID: u32 = 0x0000_0002;
+// Status (manual Figure 6-5, 6-6).
+pub const SR_IE: u64 = 1 << 0;
+pub const SR_EXL: u64 = 1 << 1;
+pub const SR_ERL: u64 = 1 << 2;
+pub const SR_KSU: u64 = 3 << 3;
+pub const SR_UX: u64 = 1 << 5;
+pub const SR_SX: u64 = 1 << 6;
+pub const SR_KX: u64 = 1 << 7;
+pub const SR_IM: u64 = 0xFF << 8;
+pub const SR_TS: u64 = 1 << 21;
+pub const SR_BEV: u64 = 1 << 22;
+pub const SR_RE: u64 = 1 << 25;
+pub const SR_FR: u64 = 1 << 26;
+pub const SR_CU0: u64 = 1 << 28;
+/// Bits 23, 21 (TS, read-only) and 19 do not take writes.
+const SR_WRITABLE: u64 = 0xFF57_FFFF;
+
+// Cause (manual Figure 6-7).
+pub const CAUSE_BD: u64 = 1 << 31;
+const CAUSE_CE_SHIFT: u32 = 28;
+/// IP2: the RCP's interrupt line (MI_INTR & MI_MASK).
+pub const CAUSE_IP2: u64 = 1 << 10;
+/// IP7: the timer (Count = Compare).
+pub const CAUSE_IP7: u64 = 1 << 15;
+/// IP1:IP0, the software interrupts: the only Cause bits software writes.
+const CAUSE_WRITABLE: u64 = 3 << 8;
+
+/// PRId: Imp 0Bh (the VR4300 series, manual 5.4.5); revision 2.2.
+pub const PRID_VALUE: u64 = 0x0000_0B22;
+/// Config (manual 5.4.6): EC = 111b (PClock = MasterClock x 1.5, the N64's 62.5 MHz to
+/// 93.75 MHz), EP = 0, bits 23:16 = 00000110b, BE = 1, bits 14:4 = 11001000110b, CU = 0, K0 = 3
+/// (K0 and CU are not initialized by reset; 3 is a cacheable kseg0).
+pub const CONFIG_RESET: u64 = 0x7006_E463;
+/// EP, BE, CU and K0 take writes.
+const CONFIG_WRITABLE: u64 = 0x0F00_800F;
+
+/// The register numbers.
+pub mod reg {
+    pub const INDEX: usize = 0;
+    pub const RANDOM: usize = 1;
+    pub const ENTRY_LO0: usize = 2;
+    pub const ENTRY_LO1: usize = 3;
+    pub const CONTEXT: usize = 4;
+    pub const PAGE_MASK: usize = 5;
+    pub const WIRED: usize = 6;
+    pub const BAD_VADDR: usize = 8;
+    pub const COUNT: usize = 9;
+    pub const ENTRY_HI: usize = 10;
+    pub const COMPARE: usize = 11;
+    pub const STATUS: usize = 12;
+    pub const CAUSE: usize = 13;
+    pub const EPC: usize = 14;
+    pub const PRID: usize = 15;
+    pub const CONFIG: usize = 16;
+    pub const LL_ADDR: usize = 17;
+    pub const WATCH_LO: usize = 18;
+    pub const WATCH_HI: usize = 19;
+    pub const X_CONTEXT: usize = 20;
+    pub const PARITY_ERROR: usize = 26;
+    pub const CACHE_ERROR: usize = 27;
+    pub const TAG_LO: usize = 28;
+    pub const TAG_HI: usize = 29;
+    pub const ERROR_EPC: usize = 30;
+}
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "savestate", derive(serde::Serialize, serde::Deserialize))]
 pub struct Cop0 {
-    pub sr: u32,
-    pub cause: u32,
-    pub epc: u32,
-    pub badvaddr: u32,
-    /// cop0r6, the target of the taken branch whose delay slot faulted.
-    pub tar: u32,
-    pub bpc: u32,
-    pub bda: u32,
-    pub dcic: u32,
-    pub bdam: u32,
-    pub bpcm: u32,
+    pub index: u64,
+    pub entry_lo0: u64,
+    pub entry_lo1: u64,
+    pub context: u64,
+    pub page_mask: u64,
+    pub wired: u64,
+    pub bad_vaddr: u64,
+    /// Count is kept as half the CPU cycles since `count_base` (it ticks at PClock / 2).
+    pub count: u32,
+    /// Half-cycles: the odd PClock not yet counted.
+    pub count_half: bool,
+    pub entry_hi: u64,
+    pub compare: u32,
+    pub status: u64,
+    pub cause: u64,
+    pub epc: u64,
+    pub config: u64,
+    pub ll_addr: u64,
+    pub watch_lo: u64,
+    pub watch_hi: u64,
+    pub x_context: u64,
+    pub parity_error: u64,
+    pub tag_lo: u64,
+    pub tag_hi: u64,
+    pub error_epc: u64,
+    /// Random counts down from 31 to Wired, once per instruction.
+    pub random: u64,
+    /// The last value written to any COP0 register: the reserved registers (7, 21-25, 31) read
+    /// it back. To be confirmed against the test ROMs (COMPAT "COP0").
+    pub latch: u64,
 }
 
 impl Default for Cop0 {
     fn default() -> Cop0 {
-        // Power-on: kernel mode, interrupts off, boot exception vectors.
-        Cop0 { sr: SR_BEV, cause: 0, epc: 0, badvaddr: 0, tar: 0, bpc: 0, bda: 0, dcic: 0, bdam: 0, bpcm: 0 }
+        Cop0 {
+            index: 0,
+            entry_lo0: 0,
+            entry_lo1: 0,
+            context: 0,
+            page_mask: 0,
+            wired: 0,
+            bad_vaddr: 0,
+            count: 0,
+            count_half: false,
+            entry_hi: 0,
+            compare: 0,
+            // Cold reset (manual "Status on Reset"): ERL = BEV = 1, TS = RP = SR = 0.
+            status: SR_ERL | SR_BEV,
+            cause: 0,
+            epc: 0,
+            config: CONFIG_RESET,
+            ll_addr: 0,
+            watch_lo: 0,
+            watch_hi: 0,
+            x_context: 0,
+            parity_error: 0,
+            tag_lo: 0,
+            tag_hi: 0,
+            error_epc: 0,
+            random: 31,
+            latch: 0,
+        }
     }
 }
 
 impl Cop0 {
+    /// Kernel mode: KSU = 00, or EXL, or ERL.
     #[inline]
-    pub fn user_mode(&self) -> bool {
-        self.sr & SR_KUC != 0
+    pub fn kernel(&self) -> bool {
+        self.mode() == 0
     }
 
-    /// SR.CUn.
+    /// KSU as the effective mode: 0 kernel, 1 supervisor, 2 user (EXL/ERL force kernel).
+    #[inline]
+    pub fn mode(&self) -> u32 {
+        if self.status & (SR_EXL | SR_ERL) != 0 { 0 } else { ((self.status & SR_KSU) >> 3) as u32 }
+    }
+
+    /// Status.CUn.
     #[inline]
     pub fn cu(&self, n: u32) -> bool {
-        self.sr & (1 << (28 + n)) != 0
+        self.status & (SR_CU0 << n) != 0
     }
 
-    /// Coprocessor `n`'s instructions may run (COP0 always in kernel mode).
+    /// Whether coprocessor `n` may be used now: CU0 is implied in kernel mode.
     #[inline]
     pub fn cop_usable(&self, n: u32) -> bool {
-        self.cu(n) || (n == 0 && !self.user_mode())
+        self.cu(n) || (n == 0 && self.mode() == 0)
     }
 
     #[inline]
-    pub fn cache_isolated(&self) -> bool {
-        self.sr & SR_ISC != 0
+    pub fn fr(&self) -> bool {
+        self.status & SR_FR != 0
     }
 
+    /// The ASID in EntryHi.
     #[inline]
-    pub fn set_irq_line(&mut self, on: bool) {
+    pub fn asid(&self) -> u8 {
+        self.entry_hi as u8
+    }
+
+    /// Drives IP2 from the RCP's interrupt line.
+    #[inline]
+    pub fn set_ip2(&mut self, on: bool) {
         if on {
             self.cause |= CAUSE_IP2;
         } else {
@@ -102,76 +241,167 @@ impl Cop0 {
         }
     }
 
-    /// IEc set and a pending CAUSE.IP bit (8-10) unmasked by SR.Im.
+    /// An interrupt is taken when IE = 1, EXL = ERL = 0 and a pending IP is unmasked.
     #[inline]
     pub fn interrupt_pending(&self) -> bool {
-        self.sr & SR_IEC != 0 && self.sr & self.cause & 0x700 != 0
+        self.status & (SR_IE | SR_EXL | SR_ERL) == SR_IE && self.status & self.cause & SR_IM != 0
     }
 
-    /// MFC0. `None` for the registers that raise a reserved instruction (0-2, 4, 10).
-    pub fn read(&self, r: usize) -> Option<u32> {
-        Some(match r {
-            3 => self.bpc,
-            5 => self.bda,
-            6 => self.tar,
-            7 => self.dcic,
-            8 => self.badvaddr,
-            9 => self.bdam,
-            11 => self.bpcm,
-            12 => self.sr,
-            13 => self.cause,
-            14 => self.epc,
-            15 => PRID,
-            0..=2 | 4 | 10 => return None,
-            _ => 0, // r16-r31: "garbage"
-        })
+    /// Advances Count by `cycles` PClocks (Count runs at half PClock); IP7 rises when Count
+    /// passes through Compare.
+    #[inline]
+    pub fn tick(&mut self, cycles: u32) {
+        let total = cycles + self.count_half as u32;
+        self.count_half = total & 1 != 0;
+        let n = total >> 1;
+        if n == 0 {
+            return;
+        }
+        let before = self.count;
+        self.count = before.wrapping_add(n);
+        // Compare is hit when it lies in (before, before + n].
+        if self.compare.wrapping_sub(before).wrapping_sub(1) < n {
+            self.cause |= CAUSE_IP7;
+        }
     }
 
-    /// MTC0. Read-only registers ignore the write; CAUSE takes only bits 8-9.
-    pub fn write(&mut self, r: usize, v: u32) {
+    /// Random steps down once per instruction, wrapping from Wired to 31.
+    #[inline]
+    pub fn step_random(&mut self) {
+        self.random = if self.random <= self.wired { 31 } else { self.random - 1 };
+    }
+
+    /// MFC0 / DMFC0.
+    pub fn read(&self, r: usize) -> u64 {
+        use reg::*;
         match r {
-            3 => self.bpc = v,
-            5 => self.bda = v,
-            7 => self.dcic = v,
-            9 => self.bdam = v,
-            11 => self.bpcm = v,
-            12 => self.sr = v & !SR_ZERO,
-            13 => self.cause = (self.cause & !0x300) | (v & 0x300),
+            INDEX => self.index,
+            RANDOM => self.random,
+            ENTRY_LO0 => self.entry_lo0,
+            ENTRY_LO1 => self.entry_lo1,
+            CONTEXT => self.context,
+            PAGE_MASK => self.page_mask,
+            WIRED => self.wired,
+            BAD_VADDR => self.bad_vaddr,
+            COUNT => self.count as u64,
+            ENTRY_HI => self.entry_hi,
+            COMPARE => self.compare as u64,
+            STATUS => self.status,
+            CAUSE => self.cause,
+            EPC => self.epc,
+            PRID => PRID_VALUE,
+            CONFIG => self.config,
+            LL_ADDR => self.ll_addr,
+            WATCH_LO => self.watch_lo,
+            WATCH_HI => self.watch_hi,
+            X_CONTEXT => self.x_context,
+            PARITY_ERROR => self.parity_error,
+            CACHE_ERROR => 0,
+            TAG_LO => self.tag_lo,
+            TAG_HI => self.tag_hi,
+            ERROR_EPC => self.error_epc,
+            _ => self.latch,
+        }
+    }
+
+    /// MTC0 / DMTC0 (the value is the whole 64-bit register; MTC0 passes it sign-extended).
+    pub fn write(&mut self, r: usize, v: u64) {
+        use reg::*;
+        self.latch = v;
+        match r {
+            INDEX => self.index = (self.index & 0x8000_0000) | (v & 0x3F),
+            ENTRY_LO0 => self.entry_lo0 = v & 0x3FFF_FFFF,
+            ENTRY_LO1 => self.entry_lo1 = v & 0x3FFF_FFFF,
+            // PTEBase takes writes; BadVPN2 (22:4) is the hardware's.
+            CONTEXT => self.context = (v & !0x7F_FFFF) | (self.context & 0x7F_FFF0),
+            PAGE_MASK => self.page_mask = v & 0x01FF_E000,
+            WIRED => {
+                self.wired = v & 0x3F;
+                self.random = 31;
+            }
+            COUNT => {
+                self.count = v as u32;
+                self.count_half = false;
+            }
+            // R (63:62), VPN2 (39:13), ASID (7:0).
+            ENTRY_HI => self.entry_hi = v & 0xC000_00FF_FFFF_E0FF,
+            COMPARE => {
+                self.compare = v as u32;
+                self.cause &= !CAUSE_IP7;
+            }
+            STATUS => self.status = (self.status & !SR_WRITABLE) | (v & SR_WRITABLE),
+            CAUSE => self.cause = (self.cause & !CAUSE_WRITABLE) | (v & CAUSE_WRITABLE),
+            EPC => self.epc = v,
+            CONFIG => self.config = (self.config & !CONFIG_WRITABLE) | (v & CONFIG_WRITABLE),
+            LL_ADDR => self.ll_addr = v as u32 as u64,
+            WATCH_LO => self.watch_lo = v as u32 as u64 & 0xFFFF_FFFB,
+            WATCH_HI => self.watch_hi = v & 0xF,
+            // PTEBase (63:33) takes writes; R and BadVPN2 are the hardware's.
+            X_CONTEXT => self.x_context = (v & !0x1_FFFF_FFFF) | (self.x_context & 0x1_FFFF_FFF0),
+            PARITY_ERROR => self.parity_error = v & 0xFF,
+            TAG_LO => self.tag_lo = v & 0x0FFF_FFC0,
+            TAG_HI => self.tag_hi = 0,
+            ERROR_EPC => self.error_epc = v,
             _ => {}
         }
     }
 
-    /// RFE: IEp/KUp to IEc/KUc, IEo/KUo to IEp/KUp; IEo/KUo stay.
-    pub fn rfe(&mut self) {
-        self.sr = (self.sr & !0xF) | ((self.sr >> 2) & 0xF);
-    }
-
-    /// BadVaddr is updated only by address errors.
-    pub fn badvaddr_on(&mut self, exc: Exc, addr: u32) {
-        if matches!(exc, Exc::AdEL | Exc::AdES) {
-            self.badvaddr = addr;
-        }
-    }
-
-    /// Enters an exception raised by the instruction at `pc` and returns the vector. CE changes
-    /// only for a coprocessor-unusable exception (psx-spx: other exceptions leave it unchanged).
-    pub fn enter(&mut self, exc: Exc, pc: u32, delay: bool, taken: bool, target: u32) -> u32 {
-        let mut c = (self.cause & !(CAUSE_BD | CAUSE_BT | 0x7C)) | exc.code() << 2;
-        if let Exc::CpU(n) = exc {
-            c = (c & !CAUSE_CE) | (n & 3) << 28;
-        }
-        if delay {
-            self.epc = pc.wrapping_sub(4);
-            c |= CAUSE_BD;
-            if taken {
-                c |= CAUSE_BT;
-                self.tar = target;
+    /// Exception entry for everything but reset and NMI (manual Figures 6-14, 6-15). `pc` is
+    /// the faulting instruction (or the branch, when `delay`). Returns the vector.
+    pub fn enter(&mut self, exc: Exc, pc: u64, delay: bool) -> u64 {
+        let refill = matches!(exc, Exc::TlbL { refill: true } | Exc::TlbS { refill: true });
+        let exl = self.status & SR_EXL != 0;
+        if !exl {
+            if delay {
+                self.cause |= CAUSE_BD;
+                self.epc = pc.wrapping_sub(4);
+            } else {
+                self.cause &= !CAUSE_BD;
+                self.epc = pc;
             }
-        } else {
-            self.epc = pc;
         }
-        self.cause = c;
-        self.sr = (self.sr & !0x3F) | ((self.sr << 2) & 0x3F);
-        if self.sr & SR_BEV != 0 { super::VEC_GENERAL_BEV } else { super::VEC_GENERAL }
+        let ce = if let Exc::CpU(n) = exc { n as u64 } else { 0 };
+        self.cause = (self.cause & !(0x1F << 2) & !(3 << CAUSE_CE_SHIFT)) | (exc.code() << 2) | (ce << CAUSE_CE_SHIFT);
+        self.status |= SR_EXL;
+        let offset = if refill && !exl {
+            // XTLB refill at 080h when the faulting mode has 64-bit addressing.
+            if self.addressing_64() { 0x080 } else { 0x000 }
+        } else {
+            0x180
+        };
+        let base: u64 = if self.status & SR_BEV != 0 { 0xFFFF_FFFF_BFC0_0200 } else { 0xFFFF_FFFF_8000_0000 };
+        base + offset
+    }
+
+    /// The faulting mode's 64-bit addressing bit (KX, SX or UX).
+    fn addressing_64(&self) -> bool {
+        let bit = match (self.status & SR_KSU) >> 3 {
+            0 => SR_KX,
+            1 => SR_SX,
+            _ => SR_UX,
+        };
+        self.status & bit != 0
+    }
+
+    /// Records a faulting virtual address: BadVAddr, and for TLB exceptions Context, XContext and
+    /// EntryHi.VPN2 (with the current ASID).
+    pub fn set_bad_vaddr(&mut self, exc: Exc, vaddr: u64) {
+        self.bad_vaddr = vaddr;
+        if exc.is_tlb() {
+            self.context = (self.context & !0x7F_FFF0) | ((vaddr >> 13) & 0x7_FFFF) << 4;
+            self.x_context = (self.x_context & !0x1_FFFF_FFF0) | ((vaddr >> 13) & 0x7FF_FFFF) << 4 | ((vaddr >> 62) & 3) << 31;
+            self.entry_hi = (vaddr & 0xC000_00FF_FFFF_E000) | (self.entry_hi & 0xFF);
+        }
+    }
+
+    /// ERET: returns the PC to resume at and leaves the error or exception level.
+    pub fn eret(&mut self) -> u64 {
+        if self.status & SR_ERL != 0 {
+            self.status &= !SR_ERL;
+            self.error_epc
+        } else {
+            self.status &= !SR_EXL;
+            self.epc
+        }
     }
 }

@@ -1,37 +1,42 @@
-//! The R3000A interpreter and COP0 (psx-spx "CPU Specifications", the R3000 manuals).
+//! The VR4300 interpreter (NEC VR4300 user's manual; MIPS III). Grown from Fig's R3000A
+//! interpreter (docs/CLEAN-ROOM.md "The copy of Fig's CPU").
 //!
-//! Pipeline model: `pc` is the instruction about to run and `next_pc` the one after it, so a
-//! branch only rewrites `next_pc` and its delay slot runs next. `delay_slot` / `branch_taken`
-//! describe the instruction at `pc` (for CAUSE.BD/BT and TAR). A branch's target is relative to
-//! its delay slot's address, which is what makes a branch inside a delay slot jump where the
-//! hardware does.
+//! Pipeline model, as in Fig: `pc` is the instruction about to run and `next_pc` the one after
+//! it, so a branch only rewrites `next_pc` and its delay slot runs next; `delay_slot` says the
+//! instruction at `pc` is in one (for Cause.BD and EPC). A branch-likely that is not taken skips
+//! its delay slot. Unlike the R3000A there is no load delay slot.
 //!
-//! The load delay: a load (or MFC0/MFC2/CFC2) leaves its value in `load` and it lands after the
-//! next instruction. That instruction reads the old register; if it writes the register itself,
-//! its write wins; if it is another load to the same register, the first value is dropped; LWL /
-//! LWR merge with the value still in flight. An exception still lets the pending load land.
+//! Registers are 64 bits. 32-bit operations sign-extend their results. Addresses are translated
+//! in 32-bit mode only: the low 32 bits of the effective address, sign-extended, select the
+//! segment (kuseg, kseg0, kseg1, ksseg, kseg3). 64-bit addressing (KX/SX/UX) is not implemented
+//! (COMPAT "VR4300").
 //!
-//! The i-cache is emulated (psx-spx "Memory Map: i-Cache"): 256 lines of 4 words with per-word
-//! valid bits, filled from the missed word to the end of the line, untouched by stores, flushed
-//! by isolated stores in TAG mode. The BIU/cache control register (FFFE0130h) lives here too.
+//! Time: each instruction costs one PClock (93.75 MHz) plus whatever the bus adds; Count runs
+//! at half that rate.
 
 pub mod cop0;
+pub mod cop1;
 pub mod disasm;
-pub mod icache;
+pub mod tlb;
 
 use cop0::{Cop0, Exc};
-use icache::ICache;
+use cop1::{Fpu, FpuResult};
+use tlb::{Lookup, Tlb};
 
 /// Register numbers by their MIPS ABI names.
 pub mod reg {
+    pub const AT: usize = 1;
     pub const V0: usize = 2;
     pub const A0: usize = 4;
     pub const A1: usize = 5;
     pub const A2: usize = 6;
     pub const A3: usize = 7;
     pub const T0: usize = 8;
-    pub const T1: usize = 9;
-    pub const T2: usize = 10;
+    pub const S3: usize = 19;
+    pub const S4: usize = 20;
+    pub const S5: usize = 21;
+    pub const S6: usize = 22;
+    pub const S7: usize = 23;
     pub const K0: usize = 26;
     pub const K1: usize = 27;
     pub const GP: usize = 28;
@@ -46,89 +51,72 @@ pub enum Size {
     Byte = 1,
     Half = 2,
     Word = 4,
+    Dword = 8,
 }
 
-/// A bus error (DBE on data, IBE on fetch): nothing answers at the address.
+/// A bus error (DBE on data, IBE on fetch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BusError;
 
-/// What the CPU sees outside itself. Addresses are the CPU's (segments included); KSEG2's cache
-/// control block never reaches the bus.
+/// What the CPU sees outside itself, by physical address (bits 31:0 of the 32-bit physical
+/// space; the VR4300 drives 32 address bits).
 pub trait Bus {
-    /// An instruction word from memory (an uncached fetch, or one word of an i-cache fill).
-    fn fetch(&mut self, addr: u32) -> Result<u32, BusError>;
-    /// A load: the value in the low `size` bytes.
-    fn read(&mut self, addr: u32, size: Size) -> Result<u32, BusError>;
-    /// A store. `value` is the whole register: psx-spx, an 8/16-bit store puts all 32 bits on
-    /// the bus, and some 32-bit I/O registers take them.
-    fn write(&mut self, addr: u32, value: u32, size: Size) -> Result<(), BusError>;
-    /// Time passes (CPU cycles).
+    /// A load: the value in the low `size` bytes, from an address aligned to `size`.
+    fn read(&mut self, paddr: u32, size: Size) -> Result<u64, BusError>;
+    /// A store of the low `size` bytes of `value` to an address aligned to `size`.
+    fn write(&mut self, paddr: u32, value: u64, size: Size) -> Result<(), BusError>;
+    /// An instruction word.
+    fn fetch(&mut self, paddr: u32) -> Result<u32, BusError> {
+        self.read(paddr, Size::Word).map(|v| v as u32)
+    }
+    /// Time passes (PClocks).
     fn tick(&mut self, _cycles: u32) {}
-    /// CPU cycles since power-on.
-    fn now(&self) -> u64 {
-        0
-    }
-    /// The interrupt controller's output, (I_STAT AND I_MASK) != 0, wired to CAUSE bit 10.
+    /// The RCP's interrupt line (MI_INTR & MI_MASK != 0), wired to Cause.IP2.
     fn irq(&self) -> bool {
-        false
-    }
-    /// An HLE call: the CPU decoded Fig's trap opcode (`HLE_OP`) while executing in the BIOS
-    /// window. `code` is its 20-bit field. Returns false if nothing handles it (then it is a
-    /// reserved instruction).
-    fn hle(&mut self, _cpu: &mut Cpu, _code: u32) -> bool {
         false
     }
 }
 
-/// Fig's HLE trap: primary opcode 3Fh (N/A on the R3000A, a reserved instruction everywhere
-/// else), with a 20-bit function code in bits 6..25. Only honoured inside the BIOS window.
-pub const HLE_OP: u32 = 0x3F;
-
-/// Exception vectors (psx-spx "Exception Vectors").
-pub const VEC_GENERAL: u32 = 0x8000_0080;
-pub const VEC_GENERAL_BEV: u32 = 0xBFC0_0180;
+/// What an access is for (selects the exception codes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    Fetch,
+    Load,
+    Store,
+}
 
 #[derive(Clone)]
 #[cfg_attr(feature = "savestate", derive(serde::Serialize, serde::Deserialize))]
 pub struct Cpu {
     /// r0-r31; r0 reads as zero.
-    pub r: [u32; 32],
-    pub hi: u32,
-    pub lo: u32,
+    pub r: [u64; 32],
+    pub hi: u64,
+    pub lo: u64,
     /// The instruction about to execute, and the one after it.
-    pub pc: u32,
-    pub next_pc: u32,
-    /// The instruction at `pc` is in a branch delay slot, and that branch was taken.
+    pub pc: u64,
+    pub next_pc: u64,
+    /// The instruction at `pc` is in a branch delay slot.
     pub delay_slot: bool,
-    pub branch_taken: bool,
-    /// The last branch's target (taken or not).
-    pub branch_target: u32,
-    /// The load in flight: register (0 = none) and value; it lands after the next instruction.
-    pub load: (u8, u32),
+    /// LL/SC's link bit.
+    pub ll_bit: bool,
     pub cop0: Cop0,
-    pub icache: ICache,
-    /// FFFE0130h, the BIU/cache configuration register.
-    pub bcc: u32,
-    /// When HI/LO are ready (bus clock), and whether the busy unit is a multiply.
-    pub hilo_ready: u64,
-    pub hilo_mult: bool,
-    /// The last multiply's rs (an aborting MTHI leaves it in LO).
-    pub mult_rs: u32,
+    pub tlb: Tlb,
+    pub fpu: Fpu,
     /// Instructions retired.
     pub retired: u64,
-    // Per-instruction context, for exceptions raised while executing it.
     #[cfg_attr(feature = "savestate", serde(skip))]
     cur: Cur,
 }
 
+/// The instruction now executing, for exceptions raised by it.
 #[derive(Clone, Copy, Default)]
 struct Cur {
-    pc: u32,
+    pc: u64,
     delay: bool,
-    taken: bool,
-    /// The load that was in flight when the instruction started (lands after it).
-    delayed: (u8, u32),
 }
+
+/// The reset vector, sign-extended.
+pub const RESET_VECTOR: u64 = 0xFFFF_FFFF_BFC0_0000;
 
 impl Default for Cpu {
     fn default() -> Cpu {
@@ -136,18 +124,13 @@ impl Default for Cpu {
             r: [0; 32],
             hi: 0,
             lo: 0,
-            pc: 0xBFC0_0000,
-            next_pc: 0xBFC0_0004,
+            pc: RESET_VECTOR,
+            next_pc: RESET_VECTOR + 4,
             delay_slot: false,
-            branch_taken: false,
-            branch_target: 0,
-            load: (0, 0),
+            ll_bit: false,
             cop0: Cop0::default(),
-            icache: ICache::default(),
-            bcc: icache::BCC_DEFAULT,
-            hilo_ready: 0,
-            hilo_mult: false,
-            mult_rs: 0,
+            tlb: Tlb::default(),
+            fpu: Fpu::default(),
             retired: 0,
             cur: Cur::default(),
         }
@@ -156,283 +139,331 @@ impl Default for Cpu {
 
 impl std::fmt::Debug for Cpu {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Cpu").field("pc", &format_args!("{:08x}", self.pc)).field("r", &self.r).finish_non_exhaustive()
+        f.debug_struct("Cpu").field("pc", &format_args!("{:016x}", self.pc)).field("r", &self.r).finish_non_exhaustive()
     }
 }
 
-#[inline]
-fn sext16(v: u32) -> u32 {
-    v as u16 as i16 as i32 as u32
+/// Sign-extends the low 32 bits.
+#[inline(always)]
+pub fn sx32(v: u64) -> u64 {
+    v as u32 as i32 as i64 as u64
+}
+
+#[inline(always)]
+fn sext16(v: u32) -> u64 {
+    v as u16 as i16 as i64 as u64
 }
 
 impl Cpu {
-    /// The address of the instruction executing now (for HLE functions that re-run themselves).
-    pub fn cur_pc(&self) -> u32 {
+    /// The address of the instruction executing now.
+    pub fn cur_pc(&self) -> u64 {
         self.cur.pc
     }
 
-    /// Sets the PC to `pc`, with no branch pending.
-    pub fn jump(&mut self, pc: u32) {
+    /// Sets the PC (sign-extended from 32 bits), with no branch pending.
+    pub fn jump(&mut self, pc: u64) {
         self.pc = pc;
         self.next_pc = pc.wrapping_add(4);
         self.delay_slot = false;
-        self.branch_taken = false;
     }
 
-    /// Writes a register from the instruction now executing: r0 stays zero, and the write
-    /// beats a load that was in flight to the same register.
-    #[inline]
-    fn set(&mut self, r: usize, v: u32) {
+    #[inline(always)]
+    fn set(&mut self, r: usize, v: u64) {
         self.r[r] = v;
         self.r[0] = 0;
-        if self.cur.delayed.0 as usize == r {
-            self.cur.delayed.0 = 0;
-        }
     }
 
-    /// Starts a delayed load into `r` (r0 loads are dropped).
-    #[inline]
-    fn delayed_load(&mut self, r: usize, v: u32) {
-        if self.cur.delayed.0 as usize == r {
-            self.cur.delayed.0 = 0;
-        }
-        self.load = if r == 0 { (0, 0) } else { (r as u8, v) };
-    }
-
-    /// The value LWL/LWR merge into: the load in flight to `r`, else the register.
-    #[inline]
-    fn merge_base(&self, r: usize) -> u32 {
-        if self.cur.delayed.0 as usize == r && r != 0 { self.cur.delayed.1 } else { self.r[r] }
+    #[inline(always)]
+    fn set32(&mut self, r: usize, v: u32) {
+        self.set(r, v as i32 as i64 as u64);
     }
 
     #[inline]
-    fn branch(&mut self, taken: bool, target: u32) {
+    fn branch(&mut self, taken: bool, target: u64) {
         self.delay_slot = true;
-        self.branch_target = target;
         if taken {
-            self.branch_taken = true;
             self.next_pc = target;
+        }
+    }
+
+    /// A branch-likely: when not taken, the delay slot is skipped.
+    #[inline]
+    fn branch_likely(&mut self, taken: bool, target: u64) {
+        if taken {
+            self.delay_slot = true;
+            self.next_pc = target;
+        } else {
+            self.pc = self.next_pc;
+            self.next_pc = self.pc.wrapping_add(4);
         }
     }
 
     /// Raises an exception for the instruction now executing.
     fn raise(&mut self, exc: Exc) {
-        let Cur { pc, delay, taken, .. } = self.cur;
-        // `self.pc` is the instruction after this one: the taken branch's target when this
-        // instruction is in a delay slot.
-        let target = self.pc;
-        let vector = self.cop0.enter(exc, pc, delay, taken, target);
+        let Cur { pc, delay } = self.cur;
+        let vector = self.cop0.enter(exc, pc, delay);
         self.jump(vector);
+    }
+
+    /// Raises an addressing exception, recording the faulting address.
+    fn fault(&mut self, exc: Exc, vaddr: u64) {
+        if exc.has_badvaddr() {
+            self.cop0.set_bad_vaddr(exc, vaddr);
+        }
+        self.raise(exc);
+    }
+
+    /// Whether 64-bit operations are allowed now: always in kernel mode, else per SX/UX.
+    #[inline]
+    fn ops64(&self) -> bool {
+        match self.cop0.mode() {
+            0 => true,
+            1 => self.cop0.status & cop0::SR_SX != 0,
+            _ => self.cop0.status & cop0::SR_UX != 0,
+        }
     }
 
     /// Executes one instruction (or takes an interrupt).
     pub fn step<B: Bus>(&mut self, bus: &mut B) {
         bus.tick(1);
-        self.cop0.set_irq_line(bus.irq());
+        self.cop0.tick(1);
+        self.cop0.step_random();
+        self.cop0.set_ip2(bus.irq());
         let pc = self.pc;
-        self.cur = Cur { pc, delay: self.delay_slot, taken: self.branch_taken, delayed: std::mem::take(&mut self.load) };
+        self.cur = Cur { pc, delay: self.delay_slot };
         self.delay_slot = false;
-        self.branch_taken = false;
         self.pc = self.next_pc;
         self.next_pc = self.pc.wrapping_add(4);
 
         if self.cop0.interrupt_pending() {
-            // psx-spx: a load in flight completes during IRQ handling.
             self.raise(Exc::Int);
         } else {
             match self.fetch(bus, pc) {
                 Ok(op) => self.execute(bus, op),
-                Err(exc) => {
-                    self.cop0.badvaddr_on(exc, pc);
-                    self.raise(exc);
-                }
+                Err(exc) => self.fault(exc, pc),
             }
-        }
-        let (r, v) = self.cur.delayed;
-        if r != 0 {
-            self.r[r as usize] = v;
         }
         self.retired += 1;
     }
 
-    /// Fetches the instruction at `pc` through the i-cache.
-    fn fetch<B: Bus>(&mut self, bus: &mut B, pc: u32) -> Result<u32, Exc> {
-        if pc & 3 != 0 || (self.cop0.user_mode() && pc >= 0x8000_0000) {
+    // ---- address translation -----------------------------------------------------------------
+
+    /// Translates a virtual address (32-bit mode). Returns the physical address.
+    #[inline]
+    fn translate(&mut self, vaddr: u64, access: Access) -> Result<u32, Exc> {
+        let v = vaddr as u32;
+        let mode = self.cop0.mode();
+        let adr = || if access == Access::Store { Exc::AdES } else { Exc::AdEL };
+        match v >> 29 {
+            // kseg0 / kseg1: unmapped (kernel only).
+            4 | 5 => {
+                if mode != 0 {
+                    return Err(adr());
+                }
+                Ok(v & 0x1FFF_FFFF)
+            }
+            // ksseg: supervisor or kernel.
+            6 if mode == 2 => Err(adr()),
+            // kseg3: kernel only.
+            7 if mode != 0 => Err(adr()),
+            _ => {
+                let sx = sx32(vaddr);
+                match self.tlb.translate(sx, self.cop0.asid(), access == Access::Store) {
+                    Lookup::Hit { paddr, .. } => Ok(paddr),
+                    Lookup::Miss => Err(if access == Access::Store { Exc::TlbS { refill: true } } else { Exc::TlbL { refill: true } }),
+                    Lookup::Invalid => Err(if access == Access::Store { Exc::TlbS { refill: false } } else { Exc::TlbL { refill: false } }),
+                    Lookup::Modified => Err(Exc::Mod),
+                }
+            }
+        }
+    }
+
+    /// Fetches the instruction at `pc`.
+    #[inline]
+    fn fetch<B: Bus>(&mut self, bus: &mut B, pc: u64) -> Result<u32, Exc> {
+        if pc & 3 != 0 {
             return Err(Exc::AdEL);
         }
-        let cached = pc < 0xA000_0000 && self.bcc & icache::BCC_IS1 != 0;
-        if cached {
-            self.icache.fetch(bus, pc, self.bcc).map_err(|_| Exc::Ibe)
-        } else {
-            // KSEG2 too: the bus answers it with a bus error (nothing executes there).
-            bus.fetch(pc).map_err(|_| Exc::Ibe)
-        }
+        let paddr = self.translate(pc, Access::Fetch)?;
+        bus.fetch(paddr).map_err(|_| Exc::Ibe)
     }
 
-    // ---- memory ----------------------------------------------------------------------------
-
-    /// Address checks shared by loads and stores; `Err` is the exception to raise.
+    /// A load of `size` bytes from an aligned address.
     #[inline]
-    fn check_addr(&self, addr: u32, align: u32, store: bool) -> Result<(), Exc> {
-        if addr & (align - 1) != 0 || (self.cop0.user_mode() && addr >= 0x8000_0000) {
-            return Err(if store { Exc::AdES } else { Exc::AdEL });
+    fn load<B: Bus>(&mut self, bus: &mut B, vaddr: u64, size: Size) -> Result<u64, Exc> {
+        if vaddr & (size as u64 - 1) != 0 {
+            return Err(Exc::AdEL);
         }
-        Ok(())
+        let paddr = self.translate(vaddr, Access::Load)?;
+        bus.read(paddr, size).map_err(|_| Exc::Dbe)
     }
 
-    fn load<B: Bus>(&mut self, bus: &mut B, addr: u32, size: Size) -> Result<u32, Exc> {
-        self.check_addr(addr, size as u32, false)?;
-        if is_cache_control(addr) {
-            return Ok(self.cache_control_read(addr));
+    #[inline]
+    fn store<B: Bus>(&mut self, bus: &mut B, vaddr: u64, value: u64, size: Size) -> Result<(), Exc> {
+        if vaddr & (size as u64 - 1) != 0 {
+            return Err(Exc::AdES);
         }
-        if self.cop0.cache_isolated() {
-            return Ok(self.icache.isolated_load(addr, self.bcc));
-        }
-        bus.read(addr, size).map_err(|_| Exc::Dbe)
+        let paddr = self.translate(vaddr, Access::Store)?;
+        bus.write(paddr, value, size).map_err(|_| Exc::Dbe)
     }
 
-    fn store<B: Bus>(&mut self, bus: &mut B, addr: u32, value: u32, size: Size) -> Result<(), Exc> {
-        self.check_addr(addr, size as u32, true)?;
-        if is_cache_control(addr) {
-            self.cache_control_write(addr, value);
-            return Ok(());
-        }
-        if self.cop0.cache_isolated() {
-            self.icache.isolated_store(addr, value, self.bcc);
-            return Ok(());
-        }
-        bus.write(addr, value, size).map_err(|_| Exc::Dbe)
-    }
-
-    fn cache_control_read(&self, addr: u32) -> u32 {
-        if addr == 0xFFFE_0130 { self.bcc } else { 0 }
-    }
-
-    fn cache_control_write(&mut self, addr: u32, v: u32) {
-        if addr == 0xFFFE_0130 {
-            // psx-spx: bits 6 and 10 always read 0.
-            self.bcc = v & !(1 << 6 | 1 << 10);
+    /// Loads into `rt`, extended by `ext`, or faults.
+    #[inline]
+    fn do_load<B: Bus>(&mut self, bus: &mut B, vaddr: u64, size: Size, rt: usize, ext: impl Fn(u64) -> u64) {
+        match self.load(bus, vaddr, size) {
+            Ok(v) => self.set(rt, ext(v)),
+            Err(e) => self.fault(e, vaddr),
         }
     }
 
-    // ---- multiply / divide timing (psx-spx "Multiply/divide") ---------------------------------
-
-    fn start_muldiv<B: Bus>(&mut self, bus: &B, cycles: u32, mult: bool) {
-        self.hilo_ready = bus.now() + cycles as u64;
-        self.hilo_mult = mult;
-    }
-
-    fn wait_hilo<B: Bus>(&mut self, bus: &mut B) {
-        let now = bus.now();
-        if now < self.hilo_ready {
-            bus.tick((self.hilo_ready - now) as u32);
+    #[inline]
+    fn do_store<B: Bus>(&mut self, bus: &mut B, vaddr: u64, value: u64, size: Size) {
+        if let Err(e) = self.store(bus, vaddr, value, size) {
+            self.fault(e, vaddr);
         }
     }
 
-    fn mult_cycles(rs: u32, signed: bool) -> u32 {
-        let m = if signed && (rs as i32) < 0 { !rs } else { rs };
-        if m < 0x800 {
-            6
-        } else if m < 0x10_0000 {
-            9
-        } else {
-            13
-        }
-    }
-
-    // ---- execute ----------------------------------------------------------------------------
+    // ---- execute -----------------------------------------------------------------------------
 
     fn execute<B: Bus>(&mut self, bus: &mut B, op: u32) {
         let rs = ((op >> 21) & 31) as usize;
         let rt = ((op >> 16) & 31) as usize;
-        let rd = ((op >> 11) & 31) as usize;
         let imm = op & 0xFFFF;
         let simm = sext16(imm);
         let s = self.r[rs];
         let t = self.r[rt];
+        let addr = s.wrapping_add(simm);
+        let btarget = self.pc.wrapping_add(simm << 2);
         match op >> 26 {
-            0x00 => self.special(bus, op, rs, rt, rd),
-            0x01 => {
-                // BcondZ: bit 16 selects GEZ/LTZ; rt = 10000b / 10001b link (r31 always written).
-                let ge = rt & 1 != 0;
-                let taken = ((s as i32) >= 0) == ge;
-                if rt & 0x1E == 0x10 {
+            0x00 => self.special(op),
+            0x01 => self.regimm(rt, s, simm, btarget),
+            0x02 | 0x03 => {
+                if op >> 26 == 0x03 {
                     self.set(reg::RA, self.pc.wrapping_add(4));
                 }
-                self.branch(taken, self.pc.wrapping_add(simm << 2));
-            }
-            0x02 => self.branch(true, (self.pc & 0xF000_0000) | ((op & 0x03FF_FFFF) << 2)),
-            0x03 => {
-                let target = (self.pc & 0xF000_0000) | ((op & 0x03FF_FFFF) << 2);
-                self.set(reg::RA, self.pc.wrapping_add(4));
+                let target = (self.pc & !0x0FFF_FFFF) | ((op as u64 & 0x03FF_FFFF) << 2);
                 self.branch(true, target);
             }
-            0x04 => self.branch(s == t, self.pc.wrapping_add(simm << 2)),
-            0x05 => self.branch(s != t, self.pc.wrapping_add(simm << 2)),
-            0x06 => self.branch((s as i32) <= 0, self.pc.wrapping_add(simm << 2)),
-            0x07 => self.branch((s as i32) > 0, self.pc.wrapping_add(simm << 2)),
+            0x04 => self.branch(s == t, btarget),
+            0x05 => self.branch(s != t, btarget),
+            0x06 => self.branch((s as i64) <= 0, btarget),
+            0x07 => self.branch((s as i64) > 0, btarget),
             0x08 => match (s as i32).checked_add(simm as i32) {
-                Some(v) => self.set(rt, v as u32),
+                Some(v) => self.set32(rt, v as u32),
                 None => self.raise(Exc::Ov),
             },
-            0x09 => self.set(rt, s.wrapping_add(simm)),
-            0x0A => self.set(rt, ((s as i32) < (simm as i32)) as u32),
-            0x0B => self.set(rt, (s < simm) as u32),
-            0x0C => self.set(rt, s & imm),
-            0x0D => self.set(rt, s | imm),
-            0x0E => self.set(rt, s ^ imm),
-            0x0F => self.set(rt, imm << 16),
-            0x10 => self.cop0_op(op, rs, rt, rd),
-            0x11 | 0x13 => {
-                // COP1/COP3: none fitted. Disabled: CpU; enabled: garbage (reads 0, writes vanish).
+            0x09 => self.set32(rt, (s as u32).wrapping_add(simm as u32)),
+            0x0A => self.set(rt, ((s as i64) < (simm as i64)) as u64),
+            0x0B => self.set(rt, (s < simm) as u64),
+            0x0C => self.set(rt, s & imm as u64),
+            0x0D => self.set(rt, s | imm as u64),
+            0x0E => self.set(rt, s ^ imm as u64),
+            0x0F => self.set32(rt, imm << 16),
+            0x10 => self.cop0_op(op, rs, rt),
+            0x11 => self.cop1_op(op, rs, rt, btarget),
+            0x12 | 0x13 => {
+                // COP2/COP3: none fitted.
                 let n = (op >> 26) & 3;
-                if !self.cop0.cop_usable(n) {
-                    self.raise(Exc::CpU(n));
-                } else if rs == 0 || rs == 2 {
-                    self.delayed_load(rt, 0);
-                } else if rs == 8 {
-                    self.branch((rt & 1) == 0, self.pc.wrapping_add(simm << 2));
-                }
+                if !self.cop0.cop_usable(n) { self.raise(Exc::CpU(n)) } else { self.raise(Exc::Ri) }
             }
-            0x12 => self.cop2_op(op, rs, rt, rd),
-            0x20 => self.do_load(bus, s.wrapping_add(simm), Size::Byte, rt, |v| v as u8 as i8 as i32 as u32),
-            0x21 => self.do_load(bus, s.wrapping_add(simm), Size::Half, rt, |v| v as u16 as i16 as i32 as u32),
-            0x22 => self.lwl_lwr(bus, s.wrapping_add(simm), rt, true),
-            0x23 => self.do_load(bus, s.wrapping_add(simm), Size::Word, rt, |v| v),
-            0x24 => self.do_load(bus, s.wrapping_add(simm), Size::Byte, rt, |v| v & 0xFF),
-            0x25 => self.do_load(bus, s.wrapping_add(simm), Size::Half, rt, |v| v & 0xFFFF),
-            0x26 => self.lwl_lwr(bus, s.wrapping_add(simm), rt, false),
-            0x28 => self.do_store(bus, s.wrapping_add(simm), t, Size::Byte),
-            0x29 => self.do_store(bus, s.wrapping_add(simm), t, Size::Half),
-            0x2A => self.swl_swr(bus, s.wrapping_add(simm), t, true),
-            0x2B => self.do_store(bus, s.wrapping_add(simm), t, Size::Word),
-            0x2E => self.swl_swr(bus, s.wrapping_add(simm), t, false),
-            0x30..=0x33 | 0x38..=0x3B => self.lwc_swc(bus, op, s.wrapping_add(simm), rt),
-            HLE_OP if (self.cur.pc & 0x1FF8_0000) == 0x1FC0_0000 => {
-                // The kernel reads registers: a load in flight (a caller's delay slot) lands first.
-                let (r, v) = std::mem::take(&mut self.cur.delayed);
-                if r != 0 {
-                    self.r[r as usize] = v;
-                }
-                if !bus.hle(self, (op >> 6) & 0xF_FFFF) {
-                    self.raise(Exc::Ri);
-                }
+            0x14 => self.branch_likely(s == t, btarget),
+            0x15 => self.branch_likely(s != t, btarget),
+            0x16 => self.branch_likely((s as i64) <= 0, btarget),
+            0x17 => self.branch_likely((s as i64) > 0, btarget),
+            0x18 | 0x19 if !self.ops64() => self.raise(Exc::Ri),
+            0x18 => match (s as i64).checked_add(simm as i64) {
+                Some(v) => self.set(rt, v as u64),
+                None => self.raise(Exc::Ov),
+            },
+            0x19 => self.set(rt, s.wrapping_add(simm)),
+            0x1A | 0x1B if !self.ops64() => self.raise(Exc::Ri),
+            0x1A => self.ldl_ldr(bus, addr, rt, true),
+            0x1B => self.ldl_ldr(bus, addr, rt, false),
+            0x20 => self.do_load(bus, addr, Size::Byte, rt, |v| v as u8 as i8 as i64 as u64),
+            0x21 => self.do_load(bus, addr, Size::Half, rt, |v| v as u16 as i16 as i64 as u64),
+            0x22 => self.lwl_lwr(bus, addr, rt, true),
+            0x23 => self.do_load(bus, addr, Size::Word, rt, sx32),
+            0x24 => self.do_load(bus, addr, Size::Byte, rt, |v| v & 0xFF),
+            0x25 => self.do_load(bus, addr, Size::Half, rt, |v| v & 0xFFFF),
+            0x26 => self.lwl_lwr(bus, addr, rt, false),
+            0x27 if !self.ops64() => self.raise(Exc::Ri),
+            0x27 => self.do_load(bus, addr, Size::Word, rt, |v| v & 0xFFFF_FFFF),
+            0x28 => self.do_store(bus, addr, t, Size::Byte),
+            0x29 => self.do_store(bus, addr, t, Size::Half),
+            0x2A => self.swl_swr(bus, addr, t, true),
+            0x2B => self.do_store(bus, addr, t, Size::Word),
+            0x2C | 0x2D if !self.ops64() => self.raise(Exc::Ri),
+            0x2C => self.sdl_sdr(bus, addr, t, true),
+            0x2D => self.sdl_sdr(bus, addr, t, false),
+            0x2E => self.swl_swr(bus, addr, t, false),
+            0x2F => self.cache_op(addr),
+            0x30 => self.ll(bus, addr, rt, Size::Word),
+            0x34 | 0x37 | 0x3C | 0x3F if !self.ops64() => self.raise(Exc::Ri),
+            0x34 => self.ll(bus, addr, rt, Size::Dword),
+            0x37 => self.do_load(bus, addr, Size::Dword, rt, |v| v),
+            0x38 => self.sc(bus, addr, rt, Size::Word),
+            0x3C => self.sc(bus, addr, rt, Size::Dword),
+            0x3F => self.do_store(bus, addr, t, Size::Dword),
+            0x31 | 0x35 | 0x39 | 0x3D => self.fpu_mem(bus, op, addr, rt),
+            0x32 | 0x33 | 0x36 | 0x3A | 0x3B | 0x3E => {
+                // LWC2/LDC2/SWC2/SDC2 and the COP3 forms: no COP2/3.
+                let n = (op >> 26) & 3;
+                if !self.cop0.cop_usable(n) { self.raise(Exc::CpU(n)) } else { self.raise(Exc::Ri) }
             }
             _ => self.raise(Exc::Ri),
         }
     }
 
-    fn special<B: Bus>(&mut self, bus: &mut B, op: u32, rs: usize, rt: usize, rd: usize) {
+    fn regimm(&mut self, rt: usize, s: u64, simm: u64, btarget: u64) {
+        let si = s as i64;
+        let ii = simm as i64;
+        match rt {
+            0x00 => self.branch(si < 0, btarget),
+            0x01 => self.branch(si >= 0, btarget),
+            0x02 => self.branch_likely(si < 0, btarget),
+            0x03 => self.branch_likely(si >= 0, btarget),
+            0x08 => self.trap(si >= ii),
+            0x09 => self.trap(s >= simm),
+            0x0A => self.trap(si < ii),
+            0x0B => self.trap(s < simm),
+            0x0C => self.trap(si == ii),
+            0x0E => self.trap(si != ii),
+            0x10..=0x13 => {
+                // BLTZAL / BGEZAL / BLTZALL / BGEZALL: r31 is written either way.
+                let taken = if rt & 1 == 0 { si < 0 } else { si >= 0 };
+                self.set(reg::RA, self.pc.wrapping_add(4));
+                if rt & 2 == 0 { self.branch(taken, btarget) } else { self.branch_likely(taken, btarget) }
+            }
+            _ => self.raise(Exc::Ri),
+        }
+    }
+
+    #[inline]
+    fn trap(&mut self, cond: bool) {
+        if cond {
+            self.raise(Exc::Tr);
+        }
+    }
+
+    fn special(&mut self, op: u32) {
+        let rs = ((op >> 21) & 31) as usize;
+        let rt = ((op >> 16) & 31) as usize;
+        let rd = ((op >> 11) & 31) as usize;
         let s = self.r[rs];
         let t = self.r[rt];
         let sa = (op >> 6) & 31;
-        match op & 0x3F {
-            0x00 => self.set(rd, t << sa),
-            0x02 => self.set(rd, t >> sa),
-            0x03 => self.set(rd, ((t as i32) >> sa) as u32),
-            0x04 => self.set(rd, t << (s & 31)),
-            0x06 => self.set(rd, t >> (s & 31)),
-            0x07 => self.set(rd, ((t as i32) >> (s & 31)) as u32),
+        let f = op & 0x3F;
+        if matches!(f, 0x14 | 0x16 | 0x17 | 0x1C..=0x1F | 0x2C..=0x2F | 0x38 | 0x3A..=0x3C | 0x3E | 0x3F) && !self.ops64() {
+            return self.raise(Exc::Ri);
+        }
+        match f {
+            0x00 => self.set32(rd, (t as u32) << sa),
+            0x02 => self.set32(rd, (t as u32) >> sa),
+            // SRA shifts the 64-bit register, then keeps the low word (MIPS III).
+            0x03 => self.set32(rd, ((t as i64) >> sa) as u32),
+            0x04 => self.set32(rd, (t as u32) << (s & 31)),
+            0x06 => self.set32(rd, (t as u32) >> (s & 31)),
+            0x07 => self.set32(rd, ((t as i64) >> (s & 31)) as u32),
             0x08 => self.branch(true, s),
             0x09 => {
                 self.set(rd, self.pc.wrapping_add(4));
@@ -440,235 +471,355 @@ impl Cpu {
             }
             0x0C => self.raise(Exc::Syscall),
             0x0D => self.raise(Exc::Break),
-            0x10 => {
-                self.wait_hilo(bus);
-                self.set(rd, self.hi);
-            }
-            0x11 => self.mt_hilo(bus, s, true),
-            0x12 => {
-                self.wait_hilo(bus);
-                self.set(rd, self.lo);
-            }
-            0x13 => self.mt_hilo(bus, s, false),
+            0x0F => {} // SYNC
+            0x10 => self.set(rd, self.hi),
+            0x11 => self.hi = s,
+            0x12 => self.set(rd, self.lo),
+            0x13 => self.lo = s,
+            0x14 => self.set(rd, t << (s & 63)),
+            0x16 => self.set(rd, t >> (s & 63)),
+            0x17 => self.set(rd, ((t as i64) >> (s & 63)) as u64),
             0x18 => {
                 let p = (s as i32 as i64) * (t as i32 as i64);
-                self.hi = (p >> 32) as u32;
-                self.lo = p as u32;
-                self.mult_rs = s;
-                self.start_muldiv(bus, Self::mult_cycles(s, true), true);
+                self.lo = sx32(p as u64);
+                self.hi = sx32((p >> 32) as u64);
             }
             0x19 => {
-                let p = (s as u64) * (t as u64);
-                self.hi = (p >> 32) as u32;
-                self.lo = p as u32;
-                self.mult_rs = s;
-                self.start_muldiv(bus, Self::mult_cycles(s, false), true);
+                let p = (s as u32 as u64) * (t as u32 as u64);
+                self.lo = sx32(p);
+                self.hi = sx32(p >> 32);
             }
             0x1A => {
                 let (n, d) = (s as i32, t as i32);
-                (self.hi, self.lo) = if d == 0 {
-                    (s, if n >= 0 { 0xFFFF_FFFF } else { 1 })
+                let (q, r) = if d == 0 {
+                    (if n >= 0 { -1 } else { 1 }, n)
                 } else if n == i32::MIN && d == -1 {
-                    (0, 0x8000_0000)
+                    (i32::MIN, 0)
                 } else {
-                    ((n % d) as u32, (n / d) as u32)
+                    (n / d, n % d)
                 };
-                self.start_muldiv(bus, 36, false);
+                self.lo = q as i64 as u64;
+                self.hi = r as i64 as u64;
             }
             0x1B => {
-                (self.hi, self.lo) = if t == 0 { (s, 0xFFFF_FFFF) } else { (s % t, s / t) };
-                self.start_muldiv(bus, 36, false);
+                let (n, d) = (s as u32, t as u32);
+                let (q, r) = if d == 0 { (u32::MAX, n) } else { (n / d, n % d) };
+                self.lo = sx32(q as u64);
+                self.hi = sx32(r as u64);
+            }
+            0x1C => {
+                let p = (s as i64 as i128) * (t as i64 as i128);
+                self.lo = p as u64;
+                self.hi = (p >> 64) as u64;
+            }
+            0x1D => {
+                let p = (s as u128) * (t as u128);
+                self.lo = p as u64;
+                self.hi = (p >> 64) as u64;
+            }
+            0x1E => {
+                let (n, d) = (s as i64, t as i64);
+                let (q, r) = if d == 0 {
+                    (if n >= 0 { -1 } else { 1 }, n)
+                } else if n == i64::MIN && d == -1 {
+                    (i64::MIN, 0)
+                } else {
+                    (n / d, n % d)
+                };
+                self.lo = q as u64;
+                self.hi = r as u64;
+            }
+            0x1F => {
+                let (q, r) = if t == 0 { (u64::MAX, s) } else { (s / t, s % t) };
+                self.lo = q;
+                self.hi = r;
             }
             0x20 => match (s as i32).checked_add(t as i32) {
-                Some(v) => self.set(rd, v as u32),
+                Some(v) => self.set32(rd, v as u32),
                 None => self.raise(Exc::Ov),
             },
-            0x21 => self.set(rd, s.wrapping_add(t)),
+            0x21 => self.set32(rd, (s as u32).wrapping_add(t as u32)),
             0x22 => match (s as i32).checked_sub(t as i32) {
-                Some(v) => self.set(rd, v as u32),
+                Some(v) => self.set32(rd, v as u32),
                 None => self.raise(Exc::Ov),
             },
-            0x23 => self.set(rd, s.wrapping_sub(t)),
+            0x23 => self.set32(rd, (s as u32).wrapping_sub(t as u32)),
             0x24 => self.set(rd, s & t),
             0x25 => self.set(rd, s | t),
             0x26 => self.set(rd, s ^ t),
             0x27 => self.set(rd, !(s | t)),
-            0x2A => self.set(rd, ((s as i32) < (t as i32)) as u32),
-            0x2B => self.set(rd, (s < t) as u32),
+            0x2A => self.set(rd, ((s as i64) < (t as i64)) as u64),
+            0x2B => self.set(rd, (s < t) as u64),
+            0x2C => match (s as i64).checked_add(t as i64) {
+                Some(v) => self.set(rd, v as u64),
+                None => self.raise(Exc::Ov),
+            },
+            0x2D => self.set(rd, s.wrapping_add(t)),
+            0x2E => match (s as i64).checked_sub(t as i64) {
+                Some(v) => self.set(rd, v as u64),
+                None => self.raise(Exc::Ov),
+            },
+            0x2F => self.set(rd, s.wrapping_sub(t)),
+            0x30 => self.trap((s as i64) >= (t as i64)),
+            0x31 => self.trap(s >= t),
+            0x32 => self.trap((s as i64) < (t as i64)),
+            0x33 => self.trap(s < t),
+            0x34 => self.trap(s == t),
+            0x36 => self.trap(s != t),
+            0x38 => self.set(rd, t << sa),
+            0x3A => self.set(rd, t >> sa),
+            0x3B => self.set(rd, ((t as i64) >> sa) as u64),
+            0x3C => self.set(rd, t << (sa + 32)),
+            0x3E => self.set(rd, t >> (sa + 32)),
+            0x3F => self.set(rd, ((t as i64) >> (sa + 32)) as u64),
             _ => self.raise(Exc::Ri),
         }
     }
 
-    /// MTHI / MTLO. psx-spx: they abort a busy multiply, leaving the other register partial;
-    /// the documented case is "mthi directly after mult leaves lo holding rs". (A busy divide's
-    /// partial values are not documented; the finished result stays.)
-    fn mt_hilo<B: Bus>(&mut self, bus: &B, v: u32, hi: bool) {
-        if hi {
-            if self.hilo_mult && bus.now() < self.hilo_ready {
-                self.lo = self.mult_rs;
-            }
-            self.hi = v;
-        } else {
-            self.lo = v;
-        }
-        self.hilo_ready = 0;
-    }
+    // ---- unaligned and linked memory ops -----------------------------------------------------
 
-    fn do_load<B: Bus>(&mut self, bus: &mut B, addr: u32, size: Size, rt: usize, ext: impl Fn(u32) -> u32) {
-        match self.load(bus, addr, size) {
-            Ok(v) => self.delayed_load(rt, ext(v)),
-            Err(e) => {
-                self.cop0.badvaddr_on(e, addr);
-                self.raise(e);
-            }
-        }
-    }
-
-    fn do_store<B: Bus>(&mut self, bus: &mut B, addr: u32, value: u32, size: Size) {
-        if let Err(e) = self.store(bus, addr, value, size) {
-            self.cop0.badvaddr_on(e, addr);
-            self.raise(e);
-        }
-    }
-
-    /// LWL (`left`) / LWR: one aligned word read, merged into the register (psx-spx "Unaligned
-    /// Load/Store (Details)").
-    fn lwl_lwr<B: Bus>(&mut self, bus: &mut B, addr: u32, rt: usize, left: bool) {
-        let aligned = addr & !3;
-        let word = match self.load(bus, aligned, Size::Word) {
-            Ok(w) => w,
-            Err(e) => {
-                self.cop0.badvaddr_on(e, addr);
-                return self.raise(e);
-            }
+    /// LWL (`left`) / LWR: one aligned word read, merged into the register (big-endian), and the
+    /// result sign-extended from 32 bits.
+    fn lwl_lwr<B: Bus>(&mut self, bus: &mut B, vaddr: u64, rt: usize, left: bool) {
+        let word = match self.load(bus, vaddr & !3, Size::Word) {
+            Ok(w) => w as u32,
+            Err(e) => return self.fault(e, vaddr),
         };
-        let old = self.merge_base(rt);
-        let sh = (addr & 3) * 8;
+        let old = self.r[rt] as u32;
+        let k = (vaddr & 3) as u32;
         let v = if left {
-            // [N*4+k]: the upper (k+1) bytes of rt from memory bytes 0..k.
-            let keep = 0x00FF_FFFFu32.checked_shr(sh).unwrap_or(0);
-            (old & keep) | (word << (24 - sh))
+            // Memory bytes k..3 go to the register's top (4-k) bytes.
+            let sh = k * 8;
+            let keep = (1u32 << sh).wrapping_sub(1);
+            (old & keep) | (word << sh)
         } else {
-            // [N*4+k]: the lower (4-k) bytes of rt from memory bytes k..3.
-            let keep = 0xFFFF_FF00u32.checked_shl(24 - sh).unwrap_or(0);
-            (old & keep) | (word >> sh)
+            // Memory bytes 0..k go to the register's low (k+1) bytes.
+            let sh = (3 - k) * 8;
+            (old & !(u32::MAX >> sh)) | (word >> sh)
         };
-        self.delayed_load(rt, v);
+        self.set32(rt, v);
     }
 
-    /// SWL / SWR: the bytes of rt the aligned word takes, written as one word store with the
-    /// untouched bytes read back first (the bus sees the merged word).
-    fn swl_swr<B: Bus>(&mut self, bus: &mut B, addr: u32, t: u32, left: bool) {
-        let aligned = addr & !3;
-        let k = addr & 3;
-        // Which bytes of the word change, and their new values.
+    /// SWL / SWR: the register's bytes written over the aligned word (big-endian), as byte and
+    /// halfword stores of just the changed bytes.
+    fn swl_swr<B: Bus>(&mut self, bus: &mut B, vaddr: u64, t: u64, left: bool) {
+        let k = (vaddr & 3) as u32;
+        let t = t as u32;
+        // In memory byte order (byte 0 = bits 31:24): which bytes change, and their values.
         let (mask, data) = if left {
-            // [N*4+k]: rt's upper (k+1) bytes go to memory bytes 0..k.
-            let mask = 0xFFFF_FFFFu32 >> (24 - k * 8);
-            (mask, t >> (24 - k * 8))
+            // rt's top (4-k) bytes go to memory bytes k..3.
+            (u32::MAX >> (k * 8), t >> (k * 8))
         } else {
-            // [N*4+k]: rt's lower (4-k) bytes go to memory bytes k..3.
-            let mask = 0xFFFF_FFFFu32 << (k * 8);
-            (mask, t << (k * 8))
+            // rt's low (k+1) bytes go to memory bytes 0..k.
+            let sh = (3 - k) * 8;
+            (u32::MAX << sh, t << sh)
         };
-        if let Err(e) = self.check_addr(aligned, 4, true) {
-            self.cop0.badvaddr_on(e, addr);
-            return self.raise(e);
-        }
-        let res = if is_cache_control(aligned) || self.cop0.cache_isolated() {
-            self.store(bus, aligned, data, Size::Word)
-        } else {
-            // Store the changed bytes in their natural sizes (a byte-enabled word write).
-            store_bytes(bus, aligned, data, mask)
-        };
-        if let Err(e) = res {
-            self.cop0.badvaddr_on(e, addr);
-            self.raise(e);
-        }
+        self.store_masked(bus, vaddr, vaddr & !3, data as u64, mask as u64, 4);
     }
 
-    fn lwc_swc<B: Bus>(&mut self, bus: &mut B, op: u32, addr: u32, _rt: usize) {
-        let n = (op >> 26) & 3;
-        let store = op & (1 << 29) != 0;
-        // ps1-tests cpu/cop (hardware): SWC0 with CU0 clear raises CpU in kernel mode too.
-        if !self.cop0.cu(n) {
-            return self.raise(Exc::CpU(n));
-        }
-        if store {
-            let v = 0;
-            self.do_store(bus, addr, v, Size::Word);
+    /// LDL / LDR: the doubleword forms.
+    fn ldl_ldr<B: Bus>(&mut self, bus: &mut B, vaddr: u64, rt: usize, left: bool) {
+        let dword = match self.load(bus, vaddr & !7, Size::Dword) {
+            Ok(w) => w,
+            Err(e) => return self.fault(e, vaddr),
+        };
+        let old = self.r[rt];
+        let k = (vaddr & 7) as u32;
+        let v = if left {
+            let sh = k * 8;
+            let keep = if sh == 0 { 0 } else { (1u64 << sh) - 1 };
+            (old & keep) | (dword << sh)
         } else {
-            match self.load(bus, addr, Size::Word) {
-                Ok(_) => {}
-                Err(e) => {
-                    self.cop0.badvaddr_on(e, addr);
-                    self.raise(e);
-                }
+            let sh = (7 - k) * 8;
+            (old & !(u64::MAX >> sh)) | (dword >> sh)
+        };
+        self.set(rt, v);
+    }
+
+    fn sdl_sdr<B: Bus>(&mut self, bus: &mut B, vaddr: u64, t: u64, left: bool) {
+        let k = (vaddr & 7) as u32;
+        let (mask, data) = if left {
+            (u64::MAX >> (k * 8), t >> (k * 8))
+        } else {
+            let sh = (7 - k) * 8;
+            (u64::MAX << sh, t << sh)
+        };
+        self.store_masked(bus, vaddr, vaddr & !7, data, mask, 8);
+    }
+
+    /// Stores the bytes of `data` selected by `mask` into the `width`-byte unit at `aligned`
+    /// (big-endian: the unit's byte 0 is the most significant). Full units go as one store.
+    fn store_masked<B: Bus>(&mut self, bus: &mut B, vaddr: u64, aligned: u64, data: u64, mask: u64, width: u32) {
+        let full = if width == 8 { u64::MAX } else { 0xFFFF_FFFF };
+        let size = if width == 8 { Size::Dword } else { Size::Word };
+        if mask == full {
+            return self.do_store(bus, aligned, data, size);
+        }
+        // Translate once (raising the store's exception for the whole unit).
+        let paddr = match self.translate(aligned, Access::Store) {
+            Ok(p) => p,
+            Err(e) => return self.fault(e, vaddr),
+        };
+        for i in 0..width {
+            let sh = (width - 1 - i) * 8;
+            if (mask >> sh) & 0xFF != 0 && bus.write(paddr + i, (data >> sh) & 0xFF, Size::Byte).is_err() {
+                return self.fault(Exc::Dbe, vaddr);
             }
         }
     }
 
-    fn cop0_op(&mut self, op: u32, rs: usize, rt: usize, rd: usize) {
-        if self.cop0.user_mode() && !self.cop0.cop_usable(0) {
+    fn ll<B: Bus>(&mut self, bus: &mut B, vaddr: u64, rt: usize, size: Size) {
+        if vaddr & (size as u64 - 1) != 0 {
+            return self.fault(Exc::AdEL, vaddr);
+        }
+        let paddr = match self.translate(vaddr, Access::Load) {
+            Ok(p) => p,
+            Err(e) => return self.fault(e, vaddr),
+        };
+        match bus.read(paddr, size) {
+            Ok(v) => {
+                self.set(rt, if size == Size::Word { sx32(v) } else { v });
+                self.cop0.ll_addr = (paddr >> 4) as u64;
+                self.ll_bit = true;
+            }
+            Err(_) => self.fault(Exc::Dbe, vaddr),
+        }
+    }
+
+    fn sc<B: Bus>(&mut self, bus: &mut B, vaddr: u64, rt: usize, size: Size) {
+        if vaddr & (size as u64 - 1) != 0 {
+            return self.fault(Exc::AdES, vaddr);
+        }
+        if self.ll_bit {
+            let t = self.r[rt];
+            match self.store(bus, vaddr, t, size) {
+                Ok(()) => self.set(rt, 1),
+                Err(e) => self.fault(e, vaddr),
+            }
+        } else {
+            // A failed SC still translates (and may fault) on hardware; the store is dropped.
+            match self.translate(vaddr, Access::Store) {
+                Ok(_) => self.set(rt, 0),
+                Err(e) => self.fault(e, vaddr),
+            }
+        }
+    }
+
+    /// CACHE: privileged; the caches are not modelled yet (COMPAT "VR4300").
+    fn cache_op(&mut self, _vaddr: u64) {
+        if !self.cop0.cop_usable(0) {
+            self.raise(Exc::CpU(0));
+        }
+    }
+
+    // ---- coprocessors ------------------------------------------------------------------------
+
+    fn cop0_op(&mut self, op: u32, rs: usize, rt: usize) {
+        if !self.cop0.cop_usable(0) {
             return self.raise(Exc::CpU(0));
         }
+        let rd = ((op >> 11) & 31) as usize;
         match rs {
-            0x00 => match self.cop0.read(rd) {
-                Some(v) => self.delayed_load(rt, v),
-                None => self.raise(Exc::Ri),
-            },
-            0x04 => self.cop0.write(rd, self.r[rt]),
-            0x08 => {
-                // BC0F / BC0T: need CU0 even in kernel mode; the condition input reads false.
-                if !self.cop0.cu(0) {
-                    return self.raise(Exc::CpU(0));
-                }
-                self.branch(rt & 1 == 0, self.pc.wrapping_add(sext16(op & 0xFFFF) << 2));
-            }
-            // COP0 commands: RFE; the TLB commands (01h, 02h, 06h, 08h) are reserved
-            // (psx-spx); any other command does nothing (ps1-tests cpu/cop: `cop0 1Fh` on hardware).
+            0x00 => self.set(rt, sx32(self.cop0.read(rd))),
+            0x01 => self.set(rt, self.cop0.read(rd)),
+            0x04 => self.cop0.write(rd, sx32(self.r[rt])),
+            0x05 => self.cop0.write(rd, self.r[rt]),
             0x10..=0x1F => match op & 0x3F {
-                0x10 => self.cop0.rfe(),
-                0x01 | 0x02 | 0x06 | 0x08 => self.raise(Exc::Ri),
-                _ => {}
+                0x01 => {
+                    let (pm, hi, lo0, lo1) = self.tlb.read(self.cop0.index as usize);
+                    self.cop0.page_mask = pm;
+                    self.cop0.entry_hi = hi;
+                    self.cop0.entry_lo0 = lo0;
+                    self.cop0.entry_lo1 = lo1;
+                }
+                0x02 | 0x06 => {
+                    let i = if op & 0x3F == 0x02 { self.cop0.index } else { self.cop0.random } as usize;
+                    let c = &self.cop0;
+                    self.tlb.write(i, c.page_mask, c.entry_hi, c.entry_lo0, c.entry_lo1);
+                }
+                0x08 => {
+                    self.cop0.index = match self.tlb.probe(self.cop0.entry_hi) {
+                        Some(i) => i as u64,
+                        None => 0x8000_0000,
+                    };
+                }
+                0x18 => {
+                    // ERET: no delay slot.
+                    let target = self.cop0.eret();
+                    self.ll_bit = false;
+                    self.jump(target);
+                }
+                _ => self.raise(Exc::Ri),
             },
             _ => self.raise(Exc::Ri),
         }
     }
 
-    fn cop2_op(&mut self, _op: u32, _rs: usize, _rt: usize, _rd: usize) {
-        // Fig's GTE is not copied: no COP2 is fitted (the VR4300 work replaces this).
-        if !self.cop0.cop_usable(2) {
-            self.raise(Exc::CpU(2));
+    fn cop1_op(&mut self, op: u32, rs: usize, rt: usize, btarget: u64) {
+        if !self.cop0.cop_usable(1) {
+            return self.raise(Exc::CpU(1));
+        }
+        let fs = ((op >> 11) & 31) as usize;
+        let fr = self.cop0.fr();
+        match rs {
+            0x00 => self.set32(rt, self.fpu.get32(fs, fr)),
+            0x01 => self.set(rt, self.fpu.get64(fs, fr)),
+            0x02 => self.set32(rt, self.fpu.read_control(fs)),
+            0x04 => self.fpu.set32(fs, fr, self.r[rt] as u32),
+            0x05 => self.fpu.set64(fs, fr, self.r[rt]),
+            0x06 => {
+                if self.fpu.write_control(fs, self.r[rt] as u32) {
+                    self.raise(Exc::Fpe);
+                }
+            }
+            0x08 => {
+                let c = self.fpu.condition();
+                match rt & 3 {
+                    0 => self.branch(!c, btarget),
+                    1 => self.branch(c, btarget),
+                    2 => self.branch_likely(!c, btarget),
+                    _ => self.branch_likely(c, btarget),
+                }
+            }
+            0x10..=0x1F => {
+                if self.fpu.arith(op, fr) == FpuResult::Exception {
+                    self.raise(Exc::Fpe);
+                }
+            }
+            _ => {
+                // An unimplemented format or transfer: the unimplemented operation exception.
+                self.fpu.arith(op | (31 << 21), fr);
+                self.raise(Exc::Fpe);
+            }
+        }
+    }
+
+    /// LWC1 / LDC1 / SWC1 / SDC1.
+    fn fpu_mem<B: Bus>(&mut self, bus: &mut B, op: u32, vaddr: u64, ft: usize) {
+        if !self.cop0.cop_usable(1) {
+            return self.raise(Exc::CpU(1));
+        }
+        let fr = self.cop0.fr();
+        match op >> 26 {
+            0x31 => match self.load(bus, vaddr, Size::Word) {
+                Ok(v) => self.fpu.set32(ft, fr, v as u32),
+                Err(e) => self.fault(e, vaddr),
+            },
+            0x35 => match self.load(bus, vaddr, Size::Dword) {
+                Ok(v) => self.fpu.set64(ft, fr, v),
+                Err(e) => self.fault(e, vaddr),
+            },
+            0x39 => {
+                let v = self.fpu.get32(ft, fr) as u64;
+                self.do_store(bus, vaddr, v, Size::Word);
+            }
+            _ => {
+                let v = self.fpu.get64(ft, fr);
+                self.do_store(bus, vaddr, v, Size::Dword);
+            }
         }
     }
 }
 
-/// FFFE0000h-FFFE01FFh, the cache control block (the rest of KSEG2 is the bus's: bus errors).
-#[inline]
-fn is_cache_control(addr: u32) -> bool {
-    addr & 0xFFFF_FE00 == 0xFFFE_0000
-}
-
-/// Writes the bytes of `data` selected by `mask` at aligned `addr`, as halfword and byte stores.
-fn store_bytes<B: Bus>(bus: &mut B, addr: u32, data: u32, mask: u32) -> Result<(), Exc> {
-    if mask == 0xFFFF_FFFF {
-        return bus.write(addr, data, Size::Word).map_err(|_| Exc::Dbe);
-    }
-    let mut i = 0;
-    while i < 4 {
-        let m = (mask >> (i * 8)) & 0xFF;
-        if m == 0 {
-            i += 1;
-            continue;
-        }
-        if i % 2 == 0 && i < 3 && (mask >> (i * 8)) & 0xFFFF == 0xFFFF {
-            bus.write(addr + i, data >> (i * 8), Size::Half).map_err(|_| Exc::Dbe)?;
-            i += 2;
-        } else {
-            bus.write(addr + i, data >> (i * 8), Size::Byte).map_err(|_| Exc::Dbe)?;
-            i += 1;
-        }
-    }
-    Ok(())
-}
+#[cfg(test)]
+mod tests;
