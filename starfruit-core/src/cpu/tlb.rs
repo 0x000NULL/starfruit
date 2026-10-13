@@ -87,9 +87,11 @@ impl Tlb {
         self.entries.iter().position(|e| e.matches(entry_hi, entry_hi as u8))
     }
 
-    /// TLBWI / TLBWR.
+    /// TLBWI / TLBWR. The mask is kept per bit pair: a pair whose upper bit is set counts as
+    /// both set, otherwise as clear (nemu64-test).
     pub fn write(&mut self, i: usize, page_mask: u64, entry_hi: u64, lo0: u64, lo1: u64) {
-        let page_mask = page_mask & 0x01FF_E000;
+        let upper = page_mask & 0x0155_4000;
+        let page_mask = upper | upper >> 1;
         self.entries[i & 31] = Entry {
             page_mask,
             hi: entry_hi & 0xC000_00FF_FFFF_E000 & !page_mask,

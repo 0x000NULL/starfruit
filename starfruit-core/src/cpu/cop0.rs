@@ -21,6 +21,9 @@ pub enum Exc {
     Syscall,
     Break,
     Ri,
+    /// A reserved instruction that still names a coprocessor in Cause.CE (an illegal COP2
+    /// instruction while CU2 is set: nemu64-test).
+    RiCop(u32),
     /// Coprocessor unusable, with the coprocessor number (Cause.CE).
     CpU(u32),
     Ov,
@@ -42,7 +45,7 @@ impl Exc {
             Exc::Dbe => 7,
             Exc::Syscall => 8,
             Exc::Break => 9,
-            Exc::Ri => 10,
+            Exc::Ri | Exc::RiCop(_) => 10,
             Exc::CpU(_) => 11,
             Exc::Ov => 12,
             Exc::Tr => 13,
@@ -208,6 +211,13 @@ impl Cop0 {
         if self.status & (SR_EXL | SR_ERL) != 0 { 0 } else { ((self.status & SR_KSU) >> 3) as u32 }
     }
 
+    /// Reverse endian: Status.RE in user mode. Data then reads as little-endian, which on the
+    /// big-endian bus is an XOR of the address's low bits; fetch swaps words (nemu64-test).
+    #[inline]
+    pub fn reverse_endian(&self) -> bool {
+        self.status & SR_RE != 0 && self.mode() == 2
+    }
+
     /// Status.CUn.
     #[inline]
     pub fn cu(&self, n: u32) -> bool {
@@ -268,7 +278,9 @@ impl Cop0 {
     /// Random steps down once per instruction, wrapping from Wired to 31.
     #[inline]
     pub fn step_random(&mut self) {
-        self.random = if self.random <= self.wired { 31 } else { self.random - 1 };
+        // A 6-bit down-counter that reloads 31 on reaching Wired; with Wired above 31 it never
+        // does, and wraps through 0-63 (nemu64-test).
+        self.random = if self.random == self.wired { 31 } else { self.random.wrapping_sub(1) & 63 };
     }
 
     /// MFC0 / DMFC0.
@@ -304,12 +316,14 @@ impl Cop0 {
         }
     }
 
-    /// MTC0 / DMTC0 (the value is the whole 64-bit register; MTC0 passes it sign-extended).
+    /// MTC0 / DMTC0: both transfer the whole 64-bit GPR (nemu64-test: MTC0 sets the upper
+    /// bits of EPC, Context, XContext and the reserved registers' latch too).
     pub fn write(&mut self, r: usize, v: u64) {
         use reg::*;
         self.latch = v;
         match r {
-            INDEX => self.index = (self.index & 0x8000_0000) | (v & 0x3F),
+            // P (bit 31) takes writes too (nemu64-test).
+            INDEX => self.index = v & 0x8000_003F,
             ENTRY_LO0 => self.entry_lo0 = v & 0x3FFF_FFFF,
             ENTRY_LO1 => self.entry_lo1 = v & 0x3FFF_FFFF,
             // PTEBase takes writes; BadVPN2 (22:4) is the hardware's.
@@ -339,7 +353,8 @@ impl Cop0 {
             // PTEBase (63:33) takes writes; R and BadVPN2 are the hardware's.
             X_CONTEXT => self.x_context = (v & !0x1_FFFF_FFFF) | (self.x_context & 0x1_FFFF_FFF0),
             PARITY_ERROR => self.parity_error = v & 0xFF,
-            TAG_LO => self.tag_lo = v & 0x0FFF_FFC0,
+            // TagLo keeps 32 bits; TagHi reads 0 whatever is written (nemu64-test).
+            TAG_LO => self.tag_lo = v & 0xFFFF_FFFF,
             TAG_HI => self.tag_hi = 0,
             ERROR_EPC => self.error_epc = v,
             _ => {}
@@ -360,7 +375,10 @@ impl Cop0 {
                 self.epc = pc;
             }
         }
-        let ce = if let Exc::CpU(n) = exc { n as u64 } else { 0 };
+        let ce = match exc {
+            Exc::CpU(n) | Exc::RiCop(n) => n as u64,
+            _ => 0,
+        };
         self.cause = (self.cause & !(0x1F << 2) & !(3 << CAUSE_CE_SHIFT)) | (exc.code() << 2) | (ce << CAUSE_CE_SHIFT);
         self.status |= SR_EXL;
         let offset = if refill && !exl {
@@ -383,16 +401,14 @@ impl Cop0 {
         self.status & bit != 0
     }
 
-    /// Records a faulting virtual address: BadVAddr, Context and XContext's BadVPN2 (address
-    /// errors update them too: krom's CPUTest/Exceptions/Unaligned), and for TLB exceptions
-    /// EntryHi.VPN2 (with the current ASID).
-    pub fn set_bad_vaddr(&mut self, exc: Exc, vaddr: u64) {
+    /// Records a faulting virtual address, for TLB exceptions and address errors alike:
+    /// BadVAddr, Context and XContext's BadVPN2 (krom's CPUTest/Exceptions/Unaligned), and
+    /// EntryHi's VPN2 and R with the current ASID (nemu64-test's 64-bit address errors).
+    pub fn set_bad_vaddr(&mut self, vaddr: u64) {
         self.bad_vaddr = vaddr;
         self.context = (self.context & !0x7F_FFF0) | ((vaddr >> 13) & 0x7_FFFF) << 4;
         self.x_context = (self.x_context & !0x1_FFFF_FFF0) | ((vaddr >> 13) & 0x7FF_FFFF) << 4 | ((vaddr >> 62) & 3) << 31;
-        if exc.is_tlb() {
-            self.entry_hi = (vaddr & 0xC000_00FF_FFFF_E000) | (self.entry_hi & 0xFF);
-        }
+        self.entry_hi = (vaddr & 0xC000_00FF_FFFF_E000) | (self.entry_hi & 0xFF);
     }
 
     /// ERET: returns the PC to resume at and leaves the error or exception level.

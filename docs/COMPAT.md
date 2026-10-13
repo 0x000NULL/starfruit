@@ -7,32 +7,65 @@ Every test ROM and title Starfruit runs, with its result. CI runs the suite on e
 | ROM | Gate | Result |
 |---|---|---|
 | `tests/roms/bin/hello.z64` (Starfruit's, libdragon e356bf3, libdragon's open IPL3) | `starfruit-test/tests/boot.rs` | **pass**: boots through the boot HLE and IPL3's RDRAM initialization, logs `hello: main loop`, keeps drawing |
-| krom (PeterLemon/N64 @ 7085543), 294 ROMs | `starfruit-test/tests/suites.rs` | fetched at the pin; every ROM loads. Their checks start at M1. Observed at M0: `CPUTest/CPU/ADD` boots through Nintendo's 6102 IPL3 (embedded in krom's ROMs) and shows PASS on every row |
-| Thar0/N64-CPU-Tests, nemu64-test, n64-vi-imagesize, tex_sampling_rom | `suites.rs` (pins) | fetched; used from M1 (CPU), M2 (RDP), M7 (VI) |
+| `tests/roms/bin/cputest.z64` (Starfruit's own CPU test ROM) | `boot.rs` `cputest_passes` | **pass**: 22 of 22 checks (MULT's operand widths, partial LWR, COP1 rounding/overflow edges, PageMask/EntryHi/Index/Random, the RCP bus's whole-word stores, RDRAM register LD) |
+| krom CPUTest (PeterLemon/N64 @ 7085543): CPU, CP0, CP1, Exceptions, 114 ROMs | `starfruit-test/tests/krom_cpu.rs` (read from the PASS/FAIL words they draw) | **pass**: 78 pass; 16 show one FAIL each, their Status row (below); 3 excluded (below); 17 only display values (goldens, pinned after review) |
+| Thar0/N64-CPU-Tests (hardware-recorded states, 30 files) | `starfruit-test/tests/thar0.rs` | **pass**: every file byte-exact, `mult` included; `div` compared on its 11 records with valid operands (below) |
+| nemu64-test (built from source @ 9a8b9f7, base set: 4637 checks in 1040 tests) | `starfruit-test/tests/nemu64.rs` | **pass**: runs to its summary in 134 fields; 293 tests fail, every one under a documented exclusion (below), none of them CPU, COP0, TLB or COP1 |
+| n64-vi-imagesize, tex_sampling_rom | `suites.rs` (pins) | fetched; used from M2 (RDP) and M7 (VI) |
 
-## Known gaps (M0)
+### Documented exclusions
 
-- **VR4300:** 32-bit addressing only (KX/SX/UX ignored: no 64-bit segments, no XTLB refill
-  from 64-bit regions); the caches are not modelled (CACHE is a no-op, all accesses go to
-  memory); one PClock per instruction plus nothing for memory (timing is measured at M1); LWR's
-  upper 32 bits on a partial load and the reserved COP0 registers' read-back are to be checked
-  against the test ROMs.
-- **COP1:** arithmetic is checked against Thar0's hardware data at M1 (flags, the
-  unimplemented-operation corner cases, CVT from 64-bit integers).
+**krom CPUTest**
+- `CPUTIMINGNTSC`, `CP1TIMINGNTSC`: exact instruction counts per field. The timing model is
+  approximate by design (within 2.5% and 2% per row).
+- `DMAAlignment-PI-ROM-FROM`: PI DMA alignment quirks for odd lengths and addresses (M7).
+- The Status row of 16 exception/COP0 ROMs (`COP0Register`, `ExceptionCompareRegisters`,
+  `ExceptionSyscall*`, `ExceptionTLB*Miss*`, `ExceptionTEQ*`, `ExceptionUnaligned*`): krom
+  recorded them on an EverDrive, whose boot leaves Status 241000E0h; a console's boot leaves
+  34000000h (nemu64-test's StartupTest), which Starfruit follows. Each ROM is pinned at exactly
+  that one FAIL and its PASS count, so any other row that regresses still fails.
+
+**Thar0**: DIV with an operand that is not a sign-extended word is UNPREDICTABLE in MIPS III; the
+VR4300's result for it is not modelled, so only DIV's 11 valid-operand records are compared.
+
+**nemu64-test**
+- M2: the RSP (it stays halted: `RSP *`, the RSP side of `SP Register Read Access From RSP`,
+  `SP Semaphore Register (...)`, `SP Set/Clear Halt`) and the RDP (`RDP *`).
+- M7: the VR4300 instruction and data caches are not modelled (the brief: "the cache ops as
+  needed"; CACHE checks its alignment and privilege and is otherwise a no-op): `cache:`,
+  `data cache:`, `icache:`, `CACHE`, `DCACHE:`, `ICACHE:`. The PI: misaligned and short DMA
+  (`cart_memory: DMA CART -> RDRAM`), the cart write latch and its decay (`cart-writing:`),
+  sub-word cart reads (`cart: Read8/Read16`). `MI Repeat:` (MI_MODE repeat mode). `rdram-regs:
+  Read more`: the RDRAM registers as the real boot leaves them read back in a layout nobody has
+  explained (the suite says so too).
+
+## Known gaps (M1)
+
+- **VR4300:** the caches (above). Timing: MULT/DIV and FPU latencies per the manual, 22 cycles
+  for an uncached RCP read; otherwise one PClock per instruction (krom's timing ROMs within
+  2.5%).
+- **COP1:** checked against Thar0's hardware data and nemu64-test (including its randomized
+  hashes, replayed as a unit test in `cpu/cop1.rs`).
 - **RDRAM:** the chips' current calibration is a model: in manual mode an index below 16 reads
   back zeros, in automatic mode a chip reports the index it was given. libdragon's IPL3 and
-  Nintendo's 6102 IPL3 both configure 8 MB with it.
+  Nintendo's 6101/6102/6103 IPL3s configure 8 MB with it.
+- **PIF:** no CIC challenge exchange, which the 6105 IPL3 uses; Ocarina of Time does not reach
+  its game yet, most likely for that (M2 needs its title screen).
 - **RCP:** the RSP stays halted (M2); the RDP is not drawn (M2); the AI is inert (M4); the PIF's
-  joybus answers controller 1 status/read only (M3/M5); VI timing is 60/50 Hz divided evenly by
-  V_SYNC and the picture is the raw framebuffer window (the scaler, filters and interlace are M7).
+  joybus answers controller 1 status/read only (M3/M5); VI timing is the line count of H/V_SYNC
+  at each standard's VI clock, the picture the raw framebuffer window (scaler, filters and
+  interlace are M7).
 
 ## Exit titles
 
-| Title | Save | Status |
-|---|---|---|
-| Super Mario 64 | EEPROM 4K | not started |
-| The Legend of Zelda: Ocarina of Time | SRAM | not started |
-| Mario Kart 64 | EEPROM 4K, Controller Pak | not started |
-| GoldenEye 007 | EEPROM 4K | not started |
-| Star Fox 64 | EEPROM 4K, Rumble Pak | not started |
-| Paper Mario | FlashRAM | not started |
+Carts in `STARFRUIT_ROMS` (sha1s in its MANIFEST). "Boots": the IPL3 accepts the seed and
+hands over to the game; nothing renders before the RSP and RDP (M2).
+
+| Title | CIC (IPL3 CRC) | Save | Status |
+|---|---|---|---|
+| Super Mario 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | boots |
+| The Legend of Zelda: Ocarina of Time (USA) (Rev 2) | 6105 (98BC2C86h) | SRAM | does not reach the game: its seed changes nothing, so it fails earlier; the 6105 IPL3's CIC challenge (not emulated) is the likely cause |
+| Mario Kart 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K, Controller Pak | boots |
+| GoldenEye 007 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | boots |
+| Star Fox 64 (USA) (Rev 1) | 6101 (6170A4A1h) | EEPROM 4K, Rumble Pak | boots |
+| Paper Mario (USA) | 6103 (0B050EE0h) | FlashRAM | boots |

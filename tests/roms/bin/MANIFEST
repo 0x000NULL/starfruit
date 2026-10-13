@@ -1,4 +1,7 @@
 # tests/roms: sources, then ROMs (scripts/build-test-roms.sh, libdragon e356bf3f56f7afbf7e5246329562f145965cfdfc)
+d35213440b040685db6e4f281932d0fb2962c22f  tests/roms/cputest/Makefile
+369deb51867878616ca4afed9f7ea5218a21963c  tests/roms/cputest/src/cputest.c
 a65030efe41e963b3985177dd42fb59b693b47bd  tests/roms/hello/Makefile
 b0fb58e08e343397ccf9958783b1cda1499dcc0c  tests/roms/hello/src/hello.c
+bbf854c16be436675335e557941279e5c09f47c2  tests/roms/bin/cputest.z64
 42e0c0b9b9919590d902dff60a9941499d8bc02d  tests/roms/bin/hello.z64

@@ -17,6 +17,28 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("DMAAlignment-PI-ROM-FROM", "PI DMA alignment quirks for odd lengths and addresses: M7"),
 ];
 
+/// ROMs whose one FAIL is their Status row: krom wrote these on an EverDrive, whose boot leaves
+/// Status 0x241000E0, where a console's leaves 0x34000000 (nemu64-test's StartupTest; boot.rs).
+/// Each must show exactly this verdict, so any other row that regresses still fails the gate.
+const EVERDRIVE_STATUS: &[(&str, usize)] = &[
+    ("COP0Register", 12),
+    ("ExceptionCompareRegisters", 4),
+    ("ExceptionSyscall", 4),
+    ("ExceptionSyscallDelay", 4),
+    ("ExceptionSyscallDelay2", 4),
+    ("ExceptionSyscallWhileInException", 4),
+    ("ExceptionTLBReadMiss", 6),
+    ("ExceptionTLBReadMissDelay", 6),
+    ("ExceptionTLBReadMissNested", 6),
+    ("ExceptionTLBReadMissNestedDelay", 6),
+    ("ExceptionTLBWriteMiss", 6),
+    ("ExceptionTLBWriteMissDelay", 6),
+    ("ExceptionTEQ", 6),
+    ("ExceptionTEQDelay", 6),
+    ("ExceptionUnaligned", 5),
+    ("ExceptionUnalignedDelay", 5),
+];
+
 /// ROMs without a PASS/FAIL verdict: checked as goldens (pending review).
 fn is_display_only(name: &str) -> bool {
     name.starts_with("FPUCompare-") || name == "COP1FullMode"
@@ -79,6 +101,12 @@ fn krom_cputest() {
     let mut problems = Vec::new();
     let mut passed = 0;
     for (name, v) in &results {
+        if let Some(&(_, passes)) = EVERDRIVE_STATUS.iter().find(|(n, _)| n == name) {
+            if *v != (Verdict::Fail { fails: 1, passes }) {
+                problems.push(format!("{name}: {v:?}, want the Status row's FAIL and {passes} PASS"));
+            }
+            continue;
+        }
         let excluded = EXCLUDED.iter().find(|(n, _)| n == name);
         match (v, excluded, is_display_only(name)) {
             (Verdict::None, _, true) => {}
@@ -89,7 +117,8 @@ fn krom_cputest() {
         }
     }
     eprintln!(
-        "krom CPUTest: {passed} pass, {} excluded, {} display-only, of {}",
+        "krom CPUTest: {passed} pass, {} EverDrive Status, {} excluded, {} display-only, of {}",
+        EVERDRIVE_STATUS.len(),
         EXCLUDED.len(),
         results.iter().filter(|(n, _)| is_display_only(n)).count(),
         results.len()

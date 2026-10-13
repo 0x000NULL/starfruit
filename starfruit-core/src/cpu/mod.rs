@@ -103,6 +103,8 @@ pub struct Cpu {
     pub delay_slot: bool,
     /// LL/SC's link bit.
     pub ll_bit: bool,
+    /// COP2's one 64-bit latch: every COP2 move reads and writes it (nemu64-test).
+    pub cop2_latch: u64,
     pub cop0: Cop0,
     pub tlb: Tlb,
     pub fpu: Fpu,
@@ -135,6 +137,7 @@ impl Default for Cpu {
             next_pc: RESET_VECTOR + 4,
             delay_slot: false,
             ll_bit: false,
+            cop2_latch: 0,
             cop0: Cop0::default(),
             tlb: Tlb::default(),
             fpu: Fpu::default(),
@@ -216,7 +219,7 @@ impl Cpu {
     /// Raises an addressing exception, recording the faulting address.
     fn fault(&mut self, exc: Exc, vaddr: u64) {
         if exc.has_badvaddr() {
-            self.cop0.set_bad_vaddr(exc, vaddr);
+            self.cop0.set_bad_vaddr(vaddr);
         }
         self.raise(exc);
     }
@@ -258,33 +261,58 @@ impl Cpu {
 
     // ---- address translation -----------------------------------------------------------------
 
-    /// Translates a virtual address (32-bit mode). Returns the physical address.
+    /// Translates a virtual address (manual 5.2). In 32-bit addressing (KX/SX/UX clear for
+    /// the mode) the address must be a sign-extended 32-bit value, else an address error; in
+    /// 64-bit addressing the 64-bit segments apply. Returns the physical address.
     #[inline]
     fn translate(&mut self, vaddr: u64, access: Access) -> Result<u32, Exc> {
-        let v = vaddr as u32;
         let mode = self.cop0.mode();
         let adr = || if access == Access::Store { Exc::AdES } else { Exc::AdEL };
-        match v >> 29 {
-            // kseg0 / kseg1: unmapped (kernel only).
-            4 | 5 => {
-                if mode != 0 {
-                    return Err(adr());
-                }
-                Ok(v & 0x1FFF_FFFF)
+        let a64 = match mode {
+            0 => self.cop0.status & cop0::SR_KX != 0,
+            1 => self.cop0.status & cop0::SR_SX != 0,
+            _ => self.cop0.status & cop0::SR_UX != 0,
+        };
+        if !a64 || vaddr == sx32(vaddr) {
+            if vaddr != sx32(vaddr) {
+                return Err(adr());
             }
-            // ksseg: supervisor or kernel.
-            6 if mode == 2 => Err(adr()),
-            // kseg3: kernel only.
-            7 if mode != 0 => Err(adr()),
-            _ => {
-                let sx = sx32(vaddr);
-                match self.tlb.translate(sx, self.cop0.asid(), access == Access::Store) {
-                    Lookup::Hit { paddr, .. } => Ok(paddr),
-                    Lookup::Miss => Err(if access == Access::Store { Exc::TlbS { refill: true } } else { Exc::TlbL { refill: true } }),
-                    Lookup::Invalid => Err(if access == Access::Store { Exc::TlbS { refill: false } } else { Exc::TlbL { refill: false } }),
-                    Lookup::Modified => Err(Exc::Mod),
-                }
-            }
+            let v = vaddr as u32;
+            return match v >> 29 {
+                // kseg0 / kseg1 (ckseg0 / ckseg1): unmapped, kernel only.
+                4 | 5 if mode == 0 => Ok(v & 0x1FFF_FFFF),
+                4 | 5 => Err(adr()),
+                // ksseg: supervisor or kernel.
+                6 if mode == 2 => Err(adr()),
+                // kseg3: kernel only.
+                7 if mode != 0 => Err(adr()),
+                // A user or supervisor access above kuseg in 32-bit mode.
+                _ if v >= 0x8000_0000 && mode == 2 => Err(adr()),
+                _ => self.tlb_lookup(vaddr, access),
+            };
+        }
+        // 64-bit segments (the compatibility ones were handled above).
+        match vaddr >> 62 {
+            // xkuseg / xsuseg / xuseg: 40 bits.
+            0 if vaddr < 1 << 40 => self.tlb_lookup(vaddr, access),
+            // xksseg / xsseg.
+            1 if mode != 2 && vaddr & 0x3FFF_FFFF_FFFF_FFFF < 1 << 40 => self.tlb_lookup(vaddr, access),
+            // xkphys: unmapped; bits 58:32 must be clear.
+            2 if mode == 0 && vaddr & 0x07FF_FFFF_0000_0000 == 0 => Ok(vaddr as u32),
+            // xkseg.
+            3 if mode == 0 && vaddr & 0x3FFF_FFFF_FFFF_FFFF <= 0x00FF_7FFF_FFFF => self.tlb_lookup(vaddr, access),
+            _ => Err(adr()),
+        }
+    }
+
+    #[inline]
+    fn tlb_lookup(&mut self, vaddr: u64, access: Access) -> Result<u32, Exc> {
+        let store = access == Access::Store;
+        match self.tlb.translate(vaddr, self.cop0.asid(), store) {
+            Lookup::Hit { paddr, .. } => Ok(paddr),
+            Lookup::Miss => Err(if store { Exc::TlbS { refill: true } } else { Exc::TlbL { refill: true } }),
+            Lookup::Invalid => Err(if store { Exc::TlbS { refill: false } } else { Exc::TlbL { refill: false } }),
+            Lookup::Modified => Err(Exc::Mod),
         }
     }
 
@@ -295,7 +323,14 @@ impl Cpu {
             return Err(Exc::AdEL);
         }
         let paddr = self.translate(pc, Access::Fetch)?;
+        let paddr = if self.cop0.reverse_endian() { paddr ^ 4 } else { paddr };
         bus.fetch(paddr).map_err(|_| Exc::Ibe)
+    }
+
+    /// The physical address bits a reverse-endian access of `size` flips (none otherwise).
+    #[inline]
+    fn re_xor(&self, size: Size) -> u32 {
+        if self.cop0.reverse_endian() { 8 - size as u32 } else { 0 }
     }
 
     /// A load of `size` bytes from an aligned address.
@@ -304,7 +339,7 @@ impl Cpu {
         if vaddr & (size as u64 - 1) != 0 {
             return Err(Exc::AdEL);
         }
-        let paddr = self.translate(vaddr, Access::Load)?;
+        let paddr = self.translate(vaddr, Access::Load)? ^ self.re_xor(size);
         bus.read(paddr, size).map_err(|_| Exc::Dbe)
     }
 
@@ -313,7 +348,7 @@ impl Cpu {
         if vaddr & (size as u64 - 1) != 0 {
             return Err(Exc::AdES);
         }
-        let paddr = self.translate(vaddr, Access::Store)?;
+        let paddr = self.translate(vaddr, Access::Store)? ^ self.re_xor(size);
         bus.write(paddr, value, size).map_err(|_| Exc::Dbe)
     }
 
@@ -371,11 +406,9 @@ impl Cpu {
             0x0F => self.set32(rt, imm << 16),
             0x10 => self.cop0_op(op, rs, rt),
             0x11 => self.cop1_op(op, rs, rt, btarget),
-            0x12 | 0x13 => {
-                // COP2/COP3: none fitted.
-                let n = (op >> 26) & 3;
-                if !self.cop0.cop_usable(n) { self.raise(Exc::CpU(n)) } else { self.raise(Exc::Ri) }
-            }
+            0x12 => self.cop2_op(op, rs, rt),
+            // COP3 does not exist: every COP3 instruction is reserved, usable or not (nemu64-test).
+            0x13 => self.raise(Exc::Ri),
             0x14 => self.branch_likely(s == t, btarget),
             0x15 => self.branch_likely(s != t, btarget),
             0x16 => self.branch_likely((s as i64) <= 0, btarget),
@@ -415,11 +448,11 @@ impl Cpu {
             0x3C => self.sc(bus, addr, rt, Size::Dword),
             0x3F => self.do_store(bus, addr, t, Size::Dword),
             0x31 | 0x35 | 0x39 | 0x3D => self.fpu_mem(bus, op, addr, rt),
-            0x32 | 0x33 | 0x36 | 0x3A | 0x3B | 0x3E => {
-                // LWC2/LDC2/SWC2/SDC2 and the COP3 forms: no COP2/3.
-                let n = (op >> 26) & 3;
-                if !self.cop0.cop_usable(n) { self.raise(Exc::CpU(n)) } else { self.raise(Exc::Ri) }
+            0x32 | 0x36 | 0x3A | 0x3E => {
+                // LWC2/LDC2/SWC2/SDC2: unusable without CU2, otherwise reserved.
+                if !self.cop0.cop_usable(2) { self.raise(Exc::CpU(2)) } else { self.raise(Exc::RiCop(2)) }
             }
+            0x33 | 0x3B => self.raise(Exc::Ri),
             _ => self.raise(Exc::Ri),
         }
     }
@@ -500,7 +533,9 @@ impl Cpu {
             0x16 => self.set(rd, t >> (s & 63)),
             0x17 => self.set(rd, ((t as i64) >> (s & 63)) as u64),
             0x18 => {
-                let p = (s as i32 as i64) * (t as i32 as i64);
+                // The multiplier takes all 64 bits of rs and the low 35 bits of rt, both signed;
+                // only operands that are not sign-extended words can tell the difference.
+                let p = (s as i64).wrapping_mul(((t << 29) as i64) >> 29);
                 self.lo = sx32(p as u64);
                 self.hi = sx32((p >> 32) as u64);
             }
@@ -598,6 +633,14 @@ impl Cpu {
 
     // ---- unaligned and linked memory ops -----------------------------------------------------
 
+    /// The byte offset of a partial access within its unit (`last` = width - 1). Reverse endian
+    /// mirrors it: the access then behaves as at vaddr ^ 7, whose unit `load`/`store` select.
+    #[inline]
+    fn partial_offset(&self, vaddr: u64, last: u64) -> u32 {
+        let k = vaddr & last;
+        (if self.cop0.reverse_endian() { last - k } else { k }) as u32
+    }
+
     /// LWL (`left`) / LWR: one aligned word read, merged into the register (big-endian), and the
     /// result sign-extended from 32 bits.
     fn lwl_lwr<B: Bus>(&mut self, bus: &mut B, vaddr: u64, rt: usize, left: bool) {
@@ -606,7 +649,7 @@ impl Cpu {
             Err(e) => return self.fault(e, vaddr),
         };
         let old = self.r[rt] as u32;
-        let k = (vaddr & 3) as u32;
+        let k = self.partial_offset(vaddr, 3);
         let v = if left {
             // Memory bytes k..3 go to the register's top (4-k) bytes.
             let sh = k * 8;
@@ -615,7 +658,13 @@ impl Cpu {
         } else {
             // Memory bytes 0..k go to the register's low (k+1) bytes.
             let sh = (3 - k) * 8;
-            (old & !(u32::MAX >> sh)) | (word >> sh)
+            let v = (old & !(u32::MAX >> sh)) | (word >> sh);
+            if k != 3 {
+                // A partial LWR leaves the register's upper 32 bits alone (Thar0's hardware data;
+                // MIPS III calls them unpredictable).
+                return self.set(rt, (self.r[rt] & !0xFFFF_FFFF) | v as u64);
+            }
+            v
         };
         self.set32(rt, v);
     }
@@ -623,7 +672,7 @@ impl Cpu {
     /// SWL / SWR: the register's bytes written over the aligned word (big-endian), as byte and
     /// halfword stores of just the changed bytes.
     fn swl_swr<B: Bus>(&mut self, bus: &mut B, vaddr: u64, t: u64, left: bool) {
-        let k = (vaddr & 3) as u32;
+        let k = self.partial_offset(vaddr, 3);
         let t = t as u32;
         // In memory byte order (byte 0 = bits 31:24): which bytes change, and their values.
         let (mask, data) = if left {
@@ -644,7 +693,7 @@ impl Cpu {
             Err(e) => return self.fault(e, vaddr),
         };
         let old = self.r[rt];
-        let k = (vaddr & 7) as u32;
+        let k = self.partial_offset(vaddr, 7);
         let v = if left {
             let sh = k * 8;
             let keep = if sh == 0 { 0 } else { (1u64 << sh) - 1 };
@@ -657,7 +706,7 @@ impl Cpu {
     }
 
     fn sdl_sdr<B: Bus>(&mut self, bus: &mut B, vaddr: u64, t: u64, left: bool) {
-        let k = (vaddr & 7) as u32;
+        let k = self.partial_offset(vaddr, 7);
         let (mask, data) = if left {
             (u64::MAX >> (k * 8), t >> (k * 8))
         } else {
@@ -673,11 +722,15 @@ impl Cpu {
         let full = if width == 8 { u64::MAX } else { 0xFFFF_FFFF };
         let size = if width == 8 { Size::Dword } else { Size::Word };
         if mask == full {
-            return self.do_store(bus, aligned, data, size);
+            // One store, but a fault still reports the instruction's own address.
+            if let Err(e) = self.store(bus, aligned, data, size) {
+                self.fault(e, vaddr);
+            }
+            return;
         }
         // Translate once (raising the store's exception for the whole unit).
         let paddr = match self.translate(aligned, Access::Store) {
-            Ok(p) => p,
+            Ok(p) => p ^ self.re_xor(size),
             Err(e) => return self.fault(e, vaddr),
         };
         for i in 0..width {
@@ -696,7 +749,7 @@ impl Cpu {
             Ok(p) => p,
             Err(e) => return self.fault(e, vaddr),
         };
-        match bus.read(paddr, size) {
+        match bus.read(paddr ^ self.re_xor(size), size) {
             Ok(v) => {
                 self.set(rt, if size == Size::Word { sx32(v) } else { v });
                 self.cop0.ll_addr = (paddr >> 4) as u64;
@@ -725,10 +778,14 @@ impl Cpu {
         }
     }
 
-    /// CACHE: privileged; the caches are not modelled yet (COMPAT "VR4300").
-    fn cache_op(&mut self, _vaddr: u64) {
+    /// CACHE: privileged; its address must be word aligned (nemu64-test). The caches are not
+    /// modelled yet (COMPAT "VR4300").
+    fn cache_op(&mut self, vaddr: u64) {
         if !self.cop0.cop_usable(0) {
-            self.raise(Exc::CpU(0));
+            return self.raise(Exc::CpU(0));
+        }
+        if vaddr & 3 != 0 {
+            self.fault(Exc::AdEL, vaddr);
         }
     }
 
@@ -742,8 +799,12 @@ impl Cpu {
         match rs {
             0x00 => self.set(rt, sx32(self.cop0.read(rd))),
             0x01 => self.set(rt, self.cop0.read(rd)),
-            0x04 => self.cop0.write(rd, sx32(self.r[rt])),
-            0x05 => self.cop0.write(rd, self.r[rt]),
+            0x04 | 0x05 => self.cop0.write(rd, self.r[rt]),
+            // CFC0, CTC0 and BC0 decode but do nothing: there are no COP0 control registers,
+            // and BC0's condition is never true (nemu64-test).
+            0x02 | 0x06 | 0x08 => {}
+            // With CO set the operand bits are ignored. RFE (0x10) is reserved; the other
+            // undefined functions are no-ops (nemu64-test).
             0x10..=0x1F => match op & 0x3F {
                 0x01 => {
                     let (pm, hi, lo0, lo1) = self.tlb.read(self.cop0.index as usize);
@@ -769,9 +830,25 @@ impl Cpu {
                     self.ll_bit = false;
                     self.jump(target);
                 }
-                _ => self.raise(Exc::Ri),
+                0x10 => self.raise(Exc::Ri),
+                _ => {}
             },
             _ => self.raise(Exc::Ri),
+        }
+    }
+
+    /// COP2: no coprocessor is fitted, but with CU2 set its moves (MFC2, DMFC2, CFC2, MTC2,
+    /// DMTC2, CTC2) go through one 64-bit latch; anything else, DCFC2 and DCTC2 included, is
+    /// reserved, naming COP2 in Cause.CE (nemu64-test).
+    fn cop2_op(&mut self, _op: u32, rs: usize, rt: usize) {
+        if !self.cop0.cop_usable(2) {
+            return self.raise(Exc::CpU(2));
+        }
+        match rs {
+            0x00 | 0x02 => self.set(rt, sx32(self.cop2_latch)),
+            0x01 => self.set(rt, self.cop2_latch),
+            0x04..=0x06 => self.cop2_latch = self.r[rt],
+            _ => self.raise(Exc::RiCop(2)),
         }
     }
 
@@ -792,9 +869,9 @@ impl Cpu {
                     self.raise(Exc::Fpe);
                 }
             }
-            0x08 => {
+            0x08 if rt < 4 => {
                 let c = self.fpu.condition();
-                match rt & 3 {
+                match rt {
                     0 => self.branch(!c, btarget),
                     1 => self.branch(c, btarget),
                     2 => self.branch_likely(!c, btarget),
@@ -808,7 +885,8 @@ impl Cpu {
                 }
             }
             _ => {
-                // An unimplemented format or transfer: the unimplemented operation exception.
+                // An unimplemented format, transfer or BC1 condition: the unimplemented
+                // operation exception.
                 self.fpu.arith(op | (31 << 21), fr);
                 self.raise(Exc::Fpe);
             }

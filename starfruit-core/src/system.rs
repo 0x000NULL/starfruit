@@ -548,8 +548,8 @@ impl System {
         } else if v & (1 << 4) != 0 && v & (1 << 3) == 0 {
             self.mi.intr |= intr::SP;
         }
-        if self.sp.status & SP_HALTED == 0 && self.warned & WARN_RSP == 0 {
-            // The RSP arrives at M2: it stays halted.
+        if self.sp.status & SP_HALTED == 0 {
+            // The RSP arrives at M2: it stays halted (noted once).
             self.warned |= WARN_RSP;
             self.sp.status |= SP_HALTED;
         }
@@ -729,11 +729,37 @@ impl System {
     }
 }
 
+/// The 32-bit word a store of `size` at `paddr` puts on the RCP bus, which writes whole words:
+/// SB and SH send the register shifted to the addressed lane with zeroes elsewhere, SD only its
+/// upper word (nemu64-test's PIF RAM and SP memory tests).
+#[inline]
+fn bus_word(value: u64, paddr: u32, size: Size) -> u32 {
+    match size {
+        Size::Dword => (value >> 32) as u32,
+        _ => (value << ((4 - size as u32 - (paddr & 3)) * 8)) as u32,
+    }
+}
+
+/// The bytes of a 32-bit bus word that a load of `size` at `paddr` sees; a doubleword gets `low`
+/// as its lower word.
+#[inline]
+fn lane(v: u32, paddr: u32, size: Size, low: u32) -> u64 {
+    match size {
+        Size::Byte => (v >> (24 - (paddr & 3) * 8)) as u64 & 0xFF,
+        Size::Half => (v >> (16 - (paddr & 2) * 8)) as u64 & 0xFFFF,
+        Size::Word => v as u64,
+        Size::Dword => (v as u64) << 32 | low as u64,
+    }
+}
+
 impl Bus for System {
     fn read(&mut self, paddr: u32, size: Size) -> Result<u64, BusError> {
         match paddr {
             0x0000_0000..=0x03EF_FFFF => Ok(self.rdram_read(paddr, size)),
-            0x03F0_0000..=0x03FF_FFFF => Ok(self.rdram.read_reg(paddr & 0xF_FFFF) as u64),
+            0x03F0_0000..=0x03FF_FFFF => {
+                // An LD reads the register into the upper word, zero below (nemu64-test).
+                Ok(lane(self.rdram.read_reg(paddr & 0xF_FFFC), paddr, size, 0))
+            }
             0x0400_0000..=0x04FF_FFFF => {
                 self.stall += RCP_READ_STALL;
                 if paddr < 0x0404_0000 && size != Size::Word {
@@ -751,16 +777,13 @@ impl Bus for System {
             }
             0x0500_0000..=0x1FBF_FFFF => {
                 let v = self.cart_read32(paddr & !3);
-                Ok(match size {
-                    Size::Byte => (v >> (24 - (paddr & 3) * 8)) as u64 & 0xFF,
-                    Size::Half => (v >> (16 - (paddr & 2) * 8)) as u64 & 0xFFFF,
-                    Size::Word => v as u64,
-                    Size::Dword => (v as u64) << 32 | self.cart_read32((paddr & !3) + 4) as u64,
-                })
+                let low = if size == Size::Dword { self.cart_read32((paddr & !3) + 4) } else { 0 };
+                Ok(lane(v, paddr, size, low))
             }
             0x1FC0_07C0..=0x1FC0_07FF => {
                 let a = (paddr & 0x3C) as usize;
-                Ok(u32::from_be_bytes(self.pif_ram[a..a + 4].try_into().unwrap()) as u64)
+                let v = u32::from_be_bytes(self.pif_ram[a..a + 4].try_into().unwrap());
+                Ok(lane(v, paddr, size, v))
             }
             // The PIF ROM: none, ever.
             _ => Ok(0),
@@ -772,16 +795,8 @@ impl Bus for System {
             0x0000_0000..=0x03EF_FFFF => self.rdram_write(paddr, value, size),
             0x03F0_0000..=0x03FF_FFFF => self.rdram.write_reg(paddr & 0xF_FFFF, value as u32),
             0x0400_0000..=0x04FF_FFFF => {
-                if paddr < 0x0404_0000 && size != Size::Word {
-                    let a = (paddr & 0x1FFF) as usize;
-                    let n = size as usize;
-                    for i in 0..n {
-                        self.sp.mem[(a + i) & 0x1FFF] = (value >> ((n - 1 - i) * 8)) as u8;
-                    }
-                } else {
-                    let v = if size == Size::Dword { (value >> 32) as u32 } else { value as u32 };
-                    self.write_reg(paddr & !3, v);
-                }
+                // DMEM/IMEM too: SB/SH/SD act as for PIF RAM (nemu64-test).
+                self.write_reg(paddr & !3, bus_word(value, paddr, size));
             }
             0x0500_0000..=0x1FBF_FFFF => {
                 if size == Size::Word {
@@ -790,7 +805,7 @@ impl Bus for System {
             }
             0x1FC0_07C0..=0x1FC0_07FF => {
                 let a = (paddr & 0x3C) as usize;
-                self.pif_ram[a..a + 4].copy_from_slice(&(value as u32).to_be_bytes());
+                self.pif_ram[a..a + 4].copy_from_slice(&bus_word(value, paddr, size).to_be_bytes());
                 if a == 0x3C {
                     self.pif_commands();
                 }

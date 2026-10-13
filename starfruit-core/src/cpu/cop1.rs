@@ -3,10 +3,14 @@
 //! Registers: 32 FGRs of 64 bits. With Status.FR = 1 each FPR is one FGR; with FR = 0 the
 //! 32-bit FGR k is half of `fgr[k & !1]` (k odd: the upper half) and a double uses the even pair.
 //!
-//! Arithmetic runs on the host's IEEE 754 binary32/binary64 and is rounded to FCR31.RM by
-//! measuring the exact residual (two-sum, fused multiply-add). Per chapter 8: a denormal or
-//! quiet-NaN operand and a denormal result raise the unimplemented operation (E) exception,
-//! which no enable bit masks; conversions to integer raise E on overflow, infinity or NaN.
+//! Arithmetic runs on the host's IEEE 754 binary64. Every result is carried as a binary64 value
+//! plus the sign of what that value lost (two-sum for add, the exact product for single
+//! multiply, a fused multiply-add residual for divide and square root), then rounded once to
+//! the destination format under FCR31.RM by `round`. Per chapter 8: a denormal or quiet-NaN
+//! operand raises the unimplemented operation (E) exception, which no enable bit masks; a
+//! signaling NaN raises invalid (V); a tiny result (judged before rounding) raises E unless FS
+//! is set with U and I disabled, when it is flushed; conversions to fixed point raise E on
+//! overflow, infinity or NaN. NaNs use the MIPS encoding: the top mantissa bit SET signals.
 
 /// FCR31 fields (manual Figure 7-2).
 pub const FCR31_RM: u32 = 3;
@@ -17,8 +21,9 @@ const FCR31_ENABLES_SHIFT: u32 = 7;
 const FCR31_CAUSE_SHIFT: u32 = 12;
 /// The bits CTC1 writes (31:25 and 22:18 read 0).
 const FCR31_WRITABLE: u32 = 0x0183_FFFF;
-/// FCR0: Imp 0Bh (manual 7.2.5); revision 0.
-pub const FCR0: u32 = 0x0000_0B00;
+/// FCR0: Imp 0Ah, revision 0, as the console reads it (nemu64-test; the manual's 7.2.5 gives
+/// the VR4300 series' 0Bh).
+pub const FCR0: u32 = 0x0000_0A00;
 
 /// The exception bits, in Cause/Enable/Flag order: I U O Z V (E is Cause only).
 pub const EX_I: u32 = 1 << 0;
@@ -28,7 +33,7 @@ pub const EX_Z: u32 = 1 << 3;
 pub const EX_V: u32 = 1 << 4;
 pub const EX_E: u32 = 1 << 5;
 
-/// The MIPS default quiet NaNs (quiet bit clear, as in all MIPS I-IV FPUs).
+/// The MIPS default NaNs (quiet: top mantissa bit clear).
 pub const QNAN_S: u32 = 0x7FBF_FFFF;
 pub const QNAN_D: u64 = 0x7FF7_FFFF_FFFF_FFFF;
 
@@ -56,60 +61,47 @@ enum Rm {
     Down,
 }
 
-/// A value's class, for the operand checks.
-fn is_denormal_s(v: u32) -> bool {
-    v & 0x7F80_0000 == 0 && v & 0x007F_FFFF != 0
-}
-fn is_denormal_d(v: u64) -> bool {
-    v & 0x7FF0_0000_0000_0000 == 0 && v & 0x000F_FFFF_FFFF_FFFF != 0
-}
-fn is_nan_s(v: u32) -> bool {
-    v & 0x7F80_0000 == 0x7F80_0000 && v & 0x007F_FFFF != 0
-}
-fn is_nan_d(v: u64) -> bool {
-    v & 0x7FF0_0000_0000_0000 == 0x7FF0_0000_0000_0000 && v & 0x000F_FFFF_FFFF_FFFF != 0
-}
-/// MIPS legacy encoding: a NaN whose top mantissa bit is SET is signaling.
-fn is_snan_s(v: u32) -> bool {
-    is_nan_s(v) && v & 0x0040_0000 != 0
-}
-fn is_snan_d(v: u64) -> bool {
-    is_nan_d(v) && v & 0x0008_0000_0000_0000 != 0
-}
-fn is_qnan_s(v: u32) -> bool {
-    is_nan_s(v) && !is_snan_s(v)
-}
-fn is_qnan_d(v: u64) -> bool {
-    is_nan_d(v) && !is_snan_d(v)
+/// The two formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fmt {
+    S,
+    D,
 }
 
-/// Moves `r` one ulp in the direction of `exact - r` when the mode requires it. `err` is the sign
-/// of (exact - r): -1, 0 or 1.
-fn adjust_f64(r: f64, err: i32, rm: Rm) -> f64 {
-    if err == 0 || !r.is_finite() && rm == Rm::Nearest {
-        return r;
-    }
-    match rm {
-        Rm::Nearest => r,
-        Rm::Up if err > 0 => r.next_up(),
-        Rm::Down if err < 0 => r.next_down(),
-        Rm::Zero if r > 0.0 && err < 0 => r.next_down(),
-        Rm::Zero if r < 0.0 && err > 0 => r.next_up(),
-        _ => r,
+/// An operand's class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Zero,
+    Denormal,
+    Normal,
+    Inf,
+    /// MIPS quiet NaN (top mantissa bit clear).
+    QNan,
+    /// MIPS signaling NaN (top mantissa bit set).
+    SNan,
+}
+
+fn class_s(v: u32) -> Class {
+    let (e, m) = ((v >> 23) & 0xFF, v & 0x7F_FFFF);
+    match (e, m) {
+        (0, 0) => Class::Zero,
+        (0, _) => Class::Denormal,
+        (0xFF, 0) => Class::Inf,
+        (0xFF, m) if m & 0x40_0000 != 0 => Class::SNan,
+        (0xFF, _) => Class::QNan,
+        _ => Class::Normal,
     }
 }
 
-fn adjust_f32(r: f32, err: i32, rm: Rm) -> f32 {
-    if err == 0 {
-        return r;
-    }
-    match rm {
-        Rm::Nearest => r,
-        Rm::Up if err > 0 => r.next_up(),
-        Rm::Down if err < 0 => r.next_down(),
-        Rm::Zero if r > 0.0 && err < 0 => r.next_down(),
-        Rm::Zero if r < 0.0 && err > 0 => r.next_up(),
-        _ => r,
+fn class_d(v: u64) -> Class {
+    let (e, m) = ((v >> 52) & 0x7FF, v & 0xF_FFFF_FFFF_FFFF);
+    match (e, m) {
+        (0, 0) => Class::Zero,
+        (0, _) => Class::Denormal,
+        (0x7FF, 0) => Class::Inf,
+        (0x7FF, m) if m & 0x8_0000_0000_0000 != 0 => Class::SNan,
+        (0x7FF, _) => Class::QNan,
+        _ => Class::Normal,
     }
 }
 
@@ -123,27 +115,91 @@ fn sign(x: f64) -> i32 {
     }
 }
 
-/// An overflowed result per the rounding mode: infinity or the largest finite value.
-fn overflow_f64(neg: bool, rm: Rm) -> f64 {
-    let to_inf = match rm {
-        Rm::Nearest => true,
-        Rm::Zero => false,
-        Rm::Up => !neg,
-        Rm::Down => neg,
-    };
-    let mag = if to_inf { f64::INFINITY } else { f64::MAX };
-    if neg { -mag } else { mag }
+/// A rounded result.
+struct Rounded {
+    bits: u64,
+    cause: u32,
+    /// Tiny before rounding (underflow handling applies).
+    tiny: bool,
 }
 
-fn overflow_f32(neg: bool, rm: Rm) -> f32 {
-    let to_inf = match rm {
-        Rm::Nearest => true,
-        Rm::Zero => false,
-        Rm::Up => !neg,
-        Rm::Down => neg,
+/// Rounds `hi + eps` to `fmt` under `rm`, where `hi` is a binary64 value and `eps` (only its
+/// sign `e` matters) is smaller than half an ulp of `hi` in binary64.
+fn round(fmt: Fmt, hi: f64, e: i32, rm: Rm) -> Rounded {
+    if hi.is_infinite() {
+        return Rounded { bits: to_bits(fmt, hi), cause: 0, tiny: false };
+    }
+    let neg = hi.is_sign_negative();
+    let (r, d) = match fmt {
+        Fmt::S => {
+            let r = hi as f32 as f64;
+            if r.is_infinite() {
+                // At least half an ulp beyond the largest single.
+                return beyond(fmt, neg, rm, below_pow2(hi, e, 128));
+            }
+            (r, hi - r)
+        }
+        Fmt::D => (hi, 0.0),
     };
-    let mag = if to_inf { f32::INFINITY } else { f32::MAX };
-    if neg { -mag } else { mag }
+    let max = match fmt {
+        Fmt::S => f32::MAX as f64,
+        Fmt::D => f64::MAX,
+    };
+    let min_normal = match fmt {
+        Fmt::S => f32::MIN_POSITIVE as f64,
+        Fmt::D => f64::MIN_POSITIVE,
+    };
+    // The direction of the exact value from r.
+    let dir = if d != 0.0 { sign(d) } else { e };
+    let exact = dir == 0;
+    let step = |r: f64, up: bool| -> f64 {
+        match fmt {
+            Fmt::S => {
+                let f = r as f32;
+                (if up { f.next_up() } else { f.next_down() }) as f64
+            }
+            Fmt::D => {
+                if up {
+                    r.next_up()
+                } else {
+                    r.next_down()
+                }
+            }
+        }
+    };
+    let mut out = r;
+    if !exact {
+        match rm {
+            Rm::Nearest => {
+                // A binary32 tie that the residual breaks: round away from r.
+                if fmt == Fmt::S && d != 0.0 && e != 0 && sign(d) == e {
+                    let half = (step(r, d > 0.0) - r).abs() / 2.0;
+                    if d.abs() == half {
+                        out = step(r, d > 0.0);
+                    }
+                }
+            }
+            Rm::Up if dir > 0 => out = step(r, true),
+            Rm::Down if dir < 0 => out = step(r, false),
+            Rm::Zero if r > 0.0 && dir < 0 || r < 0.0 && dir > 0 => out = step(r, dir > 0),
+            Rm::Zero if r == 0.0 => {}
+            _ => {}
+        }
+        // Directed rounding can step past the largest value: overflow.
+        if out.is_infinite() || out.abs() > max {
+            return overflow(fmt, neg, rm);
+        }
+    }
+    // Tininess before rounding: the exact value is nonzero and below the smallest normal.
+    let tiny = (hi != 0.0 || !exact) && (hi.abs() < min_normal || (hi.abs() == min_normal && dir == -sign(hi)));
+    Rounded { bits: to_bits(fmt, out), cause: if exact { 0 } else { EX_I }, tiny }
+}
+
+fn to_bits(fmt: Fmt, v: f64) -> u64 {
+    match fmt {
+        Fmt::S => (v as f32).to_bits() as u64,
+        Fmt::D => v.to_bits(),
+    }
 }
 
 impl Fpu {
@@ -155,15 +211,15 @@ impl Fpu {
         let fmt = (op >> 21) & 31;
         let double = fmt == 17;
         let funct = op & 0x3F;
-        let (fs, ft) = (((op >> 11) & 31) as usize, ((op >> 16) & 31) as usize);
+        let (fs, ft) = (Self::fs_index(((op >> 11) & 31) as usize, fr), ((op >> 16) & 31) as usize);
         // (exponent all zeros or all ones, mantissa zero) for each source.
         let class = |n: usize| -> (bool, bool) {
             if double {
-                let v = self.get64(n, fr);
+                let v = self.get(Fmt::D, n);
                 let e = (v >> 52) & 0x7FF;
                 (e == 0 || e == 0x7FF, v & 0xF_FFFF_FFFF_FFFF == 0)
             } else {
-                let v = self.get32(n, fr) as u64;
+                let v = self.get(Fmt::S, n);
                 let e = (v >> 23) & 0xFF;
                 (e == 0 || e == 0xFF, v & 0x7F_FFFF == 0)
             }
@@ -213,7 +269,7 @@ impl Fpu {
         };
         // Conversions to floating point finish early for a trivial source (a fixed-point zero
         // too); conversions to fixed point never do (krom's CPUTest/CP1/TIMINGNTSC).
-        let fixed_zero = (fmt == 20 && self.get32(fs, fr) == 0) || (fmt == 21 && self.get64(fs, fr) == 0);
+        let fixed_zero = (fmt == 20 && self.get(Fmt::S, fs) == 0) || (fmt == 21 && self.get(Fmt::D, fs) == 0);
         if matches!(funct, 32 | 33) && (trivial(fs) || fixed_zero) { full.min(2) } else { full }
     }
 
@@ -283,6 +339,29 @@ impl Fpu {
         }
     }
 
+    /// The register an arithmetic fs names: with FR = 0 the low bit of the index is ignored.
+    /// ft and fd use their index as is, odd or not (nemu64-test's half mode tests).
+    fn fs_index(fs: usize, fr: bool) -> usize {
+        if fr { fs } else { fs & !1 }
+    }
+
+    /// An arithmetic operand: the whole 64-bit register `i`; a single is its low word.
+    fn get(&self, fmt: Fmt, i: usize) -> u64 {
+        match fmt {
+            Fmt::S => self.fgr[i] & 0xFFFF_FFFF,
+            Fmt::D => self.fgr[i],
+        }
+    }
+
+    /// An arithmetic result: the whole 64-bit register `n`, odd ones included with FR = 0, a
+    /// single zero-extended (nemu64-test's full/half mode tests).
+    fn set(&mut self, fmt: Fmt, n: usize, _fr: bool, v: u64) {
+        self.fgr[n] = match fmt {
+            Fmt::S => v & 0xFFFF_FFFF,
+            Fmt::D => v,
+        };
+    }
+
     /// CFC1.
     pub fn read_control(&self, n: usize) -> u32 {
         match n {
@@ -312,182 +391,230 @@ impl Fpu {
         let fd = ((op >> 6) & 31) as usize;
         let funct = op & 0x3F;
         match fmt {
-            16 => self.op_s(funct, fs, ft, fd, fr),
-            17 => self.op_d(funct, fs, ft, fd, fr),
+            16 => self.op_float(Fmt::S, funct, fs, ft, fd, fr),
+            17 => self.op_float(Fmt::D, funct, fs, ft, fd, fr),
             20 | 21 => self.op_fixed(fmt == 21, funct, fs, fd, fr),
             _ => self.finish(EX_E),
         }
     }
 
-    fn op_s(&mut self, funct: u32, fs: usize, ft: usize, fd: usize, fr: bool) -> FpuResult {
-        let a = self.get32(fs, fr);
-        let b = self.get32(ft, fr);
-        match funct {
-            0..=3 => {
-                if let Some(c) = Self::check_operands_s(&[a, b]) {
-                    return self.invalid_s(c, fd, fr);
-                }
-                let (x, y) = (f32::from_bits(a) as f64, f32::from_bits(b) as f64);
-                // +, - and * of two singles are exact in f64 (bar extreme exponent gaps in +/-).
-                let (exact, zero_div) = match funct {
-                    0 => (x + y, false),
-                    1 => (x - y, false),
-                    2 => (x * y, false),
-                    _ => (x / y, y == 0.0),
-                };
-                if zero_div {
-                    if x == 0.0 {
-                        return self.invalid_s(EX_V, fd, fr);
-                    }
-                    return self.store_s(fd, fr, exact as f32, EX_Z);
-                }
-                // The f64 quotient is itself rounded: its residual's sign breaks the tie when
-                // it lands exactly on a single.
-                let err_hint = if funct == 3 { sign((-exact).mul_add(y, x)) * sign(y) } else { 0 };
-                self.round_store_s(fd, fr, exact, err_hint)
-            }
-            4 => {
-                if let Some(c) = Self::check_operands_s(&[a]) {
-                    return self.invalid_s(c, fd, fr);
-                }
-                let x = f32::from_bits(a) as f64;
-                if x < 0.0 {
-                    return self.invalid_s(EX_V, fd, fr);
-                }
-                let r = x.sqrt();
-                let err = sign((-r).mul_add(r, x));
-                self.round_store_s(fd, fr, r, err)
-            }
-            5 | 7 => {
-                if let Some(c) = Self::check_operands_s(&[a]) {
-                    return self.invalid_s(c, fd, fr);
-                }
-                let v = if funct == 5 { a & 0x7FFF_FFFF } else { a ^ 0x8000_0000 };
-                self.set32(fd, fr, v);
-                self.finish(0)
-            }
-            6 => {
-                self.set32(fd, fr, a);
-                FpuResult::Ok
-            }
-            8..=15 | 36 | 37 => {
-                if is_nan_s(a) || is_denormal_s(a) || a & 0x7F80_0000 == 0x7F80_0000 {
-                    return self.finish(EX_E);
-                }
-                self.to_fixed(funct, f32::from_bits(a) as f64, fd, fr)
-            }
-            33 => {
-                if let Some(c) = Self::check_operands_s(&[a]) {
-                    return self.invalid_d(c, fd, fr);
-                }
-                self.set64(fd, fr, (f32::from_bits(a) as f64).to_bits());
-                self.finish(0)
-            }
-            48..=63 => self.compare(
-                funct,
-                is_nan_s(a) || is_nan_s(b),
-                is_snan_s(a) || is_snan_s(b),
-                f32::from_bits(a) as f64,
-                f32::from_bits(b) as f64,
-            ),
-            _ => self.finish(EX_E),
+    /// Stores `bits` to `fd` when the cause does not trap.
+    fn store(&mut self, fmt: Fmt, fd: usize, fr: bool, bits: u64, cause: u32) -> FpuResult {
+        let r = self.finish(cause);
+        if r == FpuResult::Ok {
+            self.set(fmt, fd, fr, bits);
         }
+        r
     }
 
-    fn op_d(&mut self, funct: u32, fs: usize, ft: usize, fd: usize, fr: bool) -> FpuResult {
-        let a = self.get64(fs, fr);
-        let b = self.get64(ft, fr);
-        let (x, y) = (f64::from_bits(a), f64::from_bits(b));
-        match funct {
-            0..=3 => {
-                if let Some(c) = Self::check_operands_d(&[a, b]) {
-                    return self.invalid_d(c, fd, fr);
+    /// An invalid operation: the default NaN unless V traps.
+    fn invalid(&mut self, fmt: Fmt, fd: usize, fr: bool) -> FpuResult {
+        let nan = match fmt {
+            Fmt::S => QNAN_S as u64,
+            Fmt::D => QNAN_D,
+        };
+        self.store(fmt, fd, fr, nan, EX_V)
+    }
+
+    /// Stores a rounded result, with the underflow rules for a tiny one.
+    fn store_rounded(&mut self, fmt: Fmt, fd: usize, fr: bool, r: Rounded, neg: bool) -> FpuResult {
+        if r.tiny {
+            // E unless FS is set with U and I disabled; then flushed (manual Table 7-2).
+            if self.fcr31 & FCR31_FS == 0 || self.enables() & (EX_U | EX_I) != 0 {
+                return self.finish(EX_E);
+            }
+            let rm = self.rm();
+            let min = match fmt {
+                Fmt::S => f32::MIN_POSITIVE as f64,
+                Fmt::D => f64::MIN_POSITIVE,
+            };
+            let v = match (rm, neg) {
+                (Rm::Up, false) => min,
+                (Rm::Down, true) => -min,
+                (_, true) => -0.0,
+                _ => 0.0,
+            };
+            return self.store(fmt, fd, fr, to_bits(fmt, v), EX_U | EX_I);
+        }
+        self.store(fmt, fd, fr, r.bits, r.cause)
+    }
+
+    fn op_float(&mut self, fmt: Fmt, funct: u32, fs: usize, ft: usize, fd: usize, fr: bool) -> FpuResult {
+        let fs = Self::fs_index(fs, fr);
+        let (a, b) = (self.get(fmt, fs), self.get(fmt, ft));
+        let class = |v: u64| match fmt {
+            Fmt::S => class_s(v as u32),
+            Fmt::D => class_d(v),
+        };
+        let val = |v: u64| match fmt {
+            Fmt::S => f32::from_bits(v as u32) as f64,
+            Fmt::D => f64::from_bits(v),
+        };
+        let (ca, cb) = (class(a), class(b));
+        // Which operands this instruction reads.
+        let two = matches!(funct, 0..=3) || funct >= 48;
+        let one = matches!(funct, 4 | 5 | 7 | 8..=15 | 32 | 33 | 36 | 37);
+        if funct >= 48 {
+            return self.compare(funct, ca, cb, val(a), val(b));
+        }
+        if funct == 6 {
+            // MOV: no checks, no flags; MOV.S copies the upper word too (nemu64-test).
+            self.fgr[fd] = self.fgr[fs];
+            return FpuResult::Ok;
+        }
+        if two || one {
+            let ops: &[Class] = if two { &[ca, cb] } else { &[ca] };
+            if ops.iter().any(|c| matches!(c, Class::Denormal | Class::QNan)) {
+                return self.finish(EX_E);
+            }
+            if ops.contains(&Class::SNan) {
+                if matches!(funct, 8..=15 | 36 | 37) {
+                    return self.finish(EX_E);
                 }
-                let (r, err) = match funct {
-                    0 | 1 => {
-                        let y = if funct == 1 { -y } else { y };
-                        let s = x + y;
-                        // two-sum: x + y = s + e exactly
-                        let bb = s - x;
-                        let e = (x - (s - bb)) + (y - bb);
-                        (s, sign(e))
+                return self.invalid(if funct == 32 { Fmt::S } else if funct == 33 { Fmt::D } else { fmt }, fd, fr);
+            }
+        }
+        let rm = self.rm();
+        let (x, y) = (val(a), val(b));
+        match funct {
+            0 | 1 => {
+                let y = if funct == 1 { -y } else { y };
+                if x.is_infinite() && y.is_infinite() && x.is_sign_positive() != y.is_sign_positive() {
+                    return self.invalid(fmt, fd, fr);
+                }
+                let s = x + y;
+                if s.is_infinite() && x.is_finite() && y.is_finite() {
+                    // A binary64 sum beyond range: halved, both operands (huge) stay exact.
+                    let (hx, hy) = (x * 0.5, y * 0.5);
+                    let h = hx + hy;
+                    let bb = h - hx;
+                    let err = (hx - (h - bb)) + (hy - bb);
+                    let below = below_pow2(h, sign(err), 1023);
+                    return self.store_rounded(fmt, fd, fr, beyond(fmt, s < 0.0, rm, below), s < 0.0);
+                }
+                // two-sum: x + y = s + err exactly.
+                let bb = s - x;
+                let err = (x - (s - bb)) + (y - bb);
+                let s = if s == 0.0 && err == 0.0 {
+                    // An exact zero sum (IEEE 754): two zeros of one sign keep it; otherwise +0,
+                    // or -0 when rounding down.
+                    if x == 0.0 && y == 0.0 && x.is_sign_negative() == y.is_sign_negative() {
+                        x
+                    } else if rm == Rm::Down {
+                        -0.0
+                    } else {
+                        0.0
                     }
-                    2 => {
-                        let p = x * y;
-                        (p, sign(x.mul_add(y, -p)))
-                    }
-                    _ => {
-                        if y == 0.0 {
-                            if x == 0.0 {
-                                return self.invalid_d(EX_V, fd, fr);
-                            }
-                            return self.store_d(fd, fr, x / y, EX_Z);
-                        }
-                        let q = x / y;
-                        (q, sign((-q).mul_add(y, x)) * sign(y))
-                    }
+                } else {
+                    s
                 };
-                self.round_store_d(fd, fr, r, err)
+                let r = round(fmt, s, sign(err), rm);
+                self.store_rounded(fmt, fd, fr, r, s.is_sign_negative())
+            }
+            2 => {
+                if (x == 0.0 && y.is_infinite()) || (x.is_infinite() && y == 0.0) {
+                    return self.invalid(fmt, fd, fr);
+                }
+                let p = x * y;
+                let err = if p.is_finite() && fmt == Fmt::D { mul_residual(x, y, p) } else { 0 };
+                let tiny_d = fmt == Fmt::D && x != 0.0 && y != 0.0 && below_pow2(p, err, -1022);
+                let neg = x.is_sign_negative() != y.is_sign_negative();
+                if p.is_infinite() && x.is_finite() && y.is_finite() {
+                    // Beyond binary64: |x| >= 1 here, so x * 2^-64 is exact.
+                    let (xs, ys) = if x.abs() >= y.abs() { (x * SCALE_DOWN, y) } else { (y * SCALE_DOWN, x) };
+                    let p = xs * ys;
+                    let below = below_pow2(p, sign(xs.mul_add(ys, -p)), 960);
+                    return self.store_rounded(fmt, fd, fr, beyond(fmt, neg, rm, below), neg);
+                }
+                let mut r = round(fmt, p, err, rm);
+                if tiny_d {
+                    r.tiny = true;
+                }
+                self.store_rounded(fmt, fd, fr, r, neg)
+            }
+            3 => {
+                if (x == 0.0 && y == 0.0) || (x.is_infinite() && y.is_infinite()) {
+                    return self.invalid(fmt, fd, fr);
+                }
+                let neg = x.is_sign_negative() != y.is_sign_negative();
+                if y == 0.0 {
+                    let inf = if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+                    return self.store(fmt, fd, fr, to_bits(fmt, inf), EX_Z);
+                }
+                let q = x / y;
+                if q.is_infinite() && x.is_finite() {
+                    // Beyond binary64: |x| > 4 here, so x * 2^-64 is exact.
+                    let xs = x * SCALE_DOWN;
+                    let q = xs / y;
+                    let below = below_pow2(q, sign((-q).mul_add(y, xs)) * sign(y), 960);
+                    return self.store_rounded(fmt, fd, fr, beyond(fmt, neg, rm, below), neg);
+                }
+                let err = if q.is_finite() { div_residual(x, y, q) * sign(y) } else { 0 };
+                let mut r = round(fmt, q, err, rm);
+                if fmt == Fmt::D && q.abs() < f64::MIN_POSITIVE && x != 0.0 && y.is_finite() {
+                    r.tiny = true;
+                }
+                self.store_rounded(fmt, fd, fr, r, neg)
             }
             4 => {
-                if let Some(c) = Self::check_operands_d(&[a]) {
-                    return self.invalid_d(c, fd, fr);
-                }
                 if x < 0.0 {
-                    return self.invalid_d(EX_V, fd, fr);
+                    return self.invalid(fmt, fd, fr);
                 }
-                let r = x.sqrt();
-                self.round_store_d(fd, fr, r, sign((-r).mul_add(r, x)))
+                let s = x.sqrt();
+                let err = if s.is_finite() { sqrt_residual(x, s) } else { 0 };
+                let r = round(fmt, s, err, rm);
+                self.store_rounded(fmt, fd, fr, r, false)
             }
             5 | 7 => {
-                if let Some(c) = Self::check_operands_d(&[a]) {
-                    return self.invalid_d(c, fd, fr);
-                }
-                let v = if funct == 5 { a & !(1 << 63) } else { a ^ (1 << 63) };
-                self.set64(fd, fr, v);
-                self.finish(0)
-            }
-            6 => {
-                self.set64(fd, fr, a);
-                FpuResult::Ok
+                // ABS / NEG: sign only, but the operand checks above still apply.
+                let bit = match fmt {
+                    Fmt::S => 1u64 << 31,
+                    Fmt::D => 1u64 << 63,
+                };
+                let v = if funct == 5 { a & !bit } else { a ^ bit };
+                self.store(fmt, fd, fr, v, 0)
             }
             8..=15 | 36 | 37 => {
-                if is_nan_d(a) || is_denormal_d(a) || a & 0x7FF0_0000_0000_0000 == 0x7FF0_0000_0000_0000 {
+                if matches!(ca, Class::Inf) {
                     return self.finish(EX_E);
                 }
                 self.to_fixed(funct, x, fd, fr)
             }
             32 => {
-                if let Some(c) = Self::check_operands_d(&[a]) {
-                    return self.invalid_s(c, fd, fr);
+                if fmt == Fmt::S {
+                    // CVT.S.S: an invalid format.
+                    return self.finish(EX_E);
                 }
-                self.round_store_s(fd, fr, x, 0)
+                let r = round(Fmt::S, x, 0, rm);
+                self.store_rounded(Fmt::S, fd, fr, r, x.is_sign_negative())
             }
-            48..=63 => self.compare(funct, is_nan_d(a) || is_nan_d(b), is_snan_d(a) || is_snan_d(b), x, y),
+            33 => {
+                if fmt == Fmt::D {
+                    return self.finish(EX_E);
+                }
+                self.store(Fmt::D, fd, fr, x.to_bits(), 0)
+            }
             _ => self.finish(EX_E),
         }
     }
 
-    /// CVT.S / CVT.D from W (`long` false) or L.
+    /// CVT.S / CVT.D from W (`long` false) or L. A long of 2^55 or more in magnitude is
+    /// unimplemented (nemu64-test).
     fn op_fixed(&mut self, long: bool, funct: u32, fs: usize, fd: usize, fr: bool) -> FpuResult {
-        let v: i64 = if long { self.get64(fs, fr) as i64 } else { self.get32(fs, fr) as i32 as i64 };
-        match funct {
-            32 => {
-                let r = v as f32;
-                let err = sign_i128(v as i128 - r as i128);
-                let r = adjust_f32(r, err, self.rm());
-                self.set32(fd, fr, r.to_bits());
-                self.finish(if err != 0 { EX_I } else { 0 })
-            }
-            33 => {
-                let r = v as f64;
-                let err = sign_i128(v as i128 - r as i128);
-                let r = adjust_f64(r, err, self.rm());
-                self.set64(fd, fr, r.to_bits());
-                self.finish(if err != 0 { EX_I } else { 0 })
-            }
-            _ => self.finish(EX_E),
+        let fs = Self::fs_index(fs, fr);
+        let v: i64 = if long { self.get(Fmt::D, fs) as i64 } else { self.get(Fmt::S, fs) as u32 as i32 as i64 };
+        if long && !(-(1i64 << 55)..(1i64 << 55)).contains(&v) {
+            return self.finish(EX_E);
         }
+        let fmt = match funct {
+            32 => Fmt::S,
+            33 => Fmt::D,
+            _ => return self.finish(EX_E),
+        };
+        let hi = v as f64;
+        let err = (v as i128 - hi as i128).signum() as i32;
+        let r = round(fmt, hi, err, self.rm());
+        self.store_rounded(fmt, fd, fr, r, v < 0)
     }
 
     /// ROUND/TRUNC/CEIL/FLOOR .L/.W and CVT.W/CVT.L (current mode) of a finite `x`.
@@ -507,157 +634,116 @@ impl Fpu {
         let long = matches!(funct, 8..=11 | 37);
         let inexact = if rounded != x { EX_I } else { 0 };
         if long {
-            if !(-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&rounded) {
+            // Only |result| < 2^53 is implemented (nemu64-test).
+            if rounded.abs() >= 9_007_199_254_740_992.0 {
                 return self.finish(EX_E);
             }
-            self.set64(fd, fr, rounded as i64 as u64);
+            self.store(Fmt::D, fd, fr, rounded as i64 as u64, inexact)
         } else {
             if !(-2_147_483_648.0..2_147_483_648.0).contains(&rounded) {
                 return self.finish(EX_E);
             }
-            self.set32(fd, fr, rounded as i32 as u32);
+            self.store(Fmt::S, fd, fr, rounded as i32 as u32 as u64, inexact)
         }
-        self.finish(inexact)
     }
 
-    /// C.cond.fmt: bit 0 unordered, bit 1 equal, bit 2 less; conditions 8-15 signal on any NaN.
-    fn compare(&mut self, funct: u32, nan: bool, snan: bool, x: f64, y: f64) -> FpuResult {
+    /// C.cond.fmt: bit 0 unordered, bit 1 equal, bit 2 less; conditions 8-15 signal on any NaN,
+    /// 0-7 on signaling NaNs only. C is written unless the invalid exception traps.
+    fn compare(&mut self, funct: u32, ca: Class, cb: Class, x: f64, y: f64) -> FpuResult {
         let cond = funct & 15;
-        if snan || (nan && cond & 8 != 0) {
-            return self.finish(EX_V);
-        }
-        let result = if nan { cond & 1 != 0 } else { (cond & 2 != 0 && x == y) || (cond & 4 != 0 && x < y) };
-        if result {
-            self.fcr31 |= FCR31_C;
-        } else {
-            self.fcr31 &= !FCR31_C;
-        }
-        self.finish(0)
-    }
-
-    /// E for denormal or quiet-NaN operands, V for signaling NaNs.
-    fn check_operands_s(ops: &[u32]) -> Option<u32> {
-        if ops.iter().any(|&v| is_denormal_s(v) || is_qnan_s(v)) {
-            return Some(EX_E);
-        }
-        if ops.iter().any(|&v| is_snan_s(v)) {
-            return Some(EX_V);
-        }
-        None
-    }
-
-    fn check_operands_d(ops: &[u64]) -> Option<u32> {
-        if ops.iter().any(|&v| is_denormal_d(v) || is_qnan_d(v)) {
-            return Some(EX_E);
-        }
-        if ops.iter().any(|&v| is_snan_d(v)) {
-            return Some(EX_V);
-        }
-        None
-    }
-
-    /// An invalid operation: E traps; V stores the default NaN unless enabled.
-    fn invalid_s(&mut self, cause: u32, fd: usize, fr: bool) -> FpuResult {
-        let r = self.finish(cause);
+        let nan = |c: Class| matches!(c, Class::QNan | Class::SNan);
+        let unordered = nan(ca) || nan(cb);
+        let signal = ca == Class::SNan || cb == Class::SNan || (unordered && cond & 8 != 0);
+        let result = if unordered { cond & 1 != 0 } else { (cond & 2 != 0 && x == y) || (cond & 4 != 0 && x < y) };
+        let r = self.finish(if signal { EX_V } else { 0 });
         if r == FpuResult::Ok {
-            self.set32(fd, fr, QNAN_S);
+            if result {
+                self.fcr31 |= FCR31_C;
+            } else {
+                self.fcr31 &= !FCR31_C;
+            }
         }
         r
-    }
-
-    fn invalid_d(&mut self, cause: u32, fd: usize, fr: bool) -> FpuResult {
-        let r = self.finish(cause);
-        if r == FpuResult::Ok {
-            self.set64(fd, fr, QNAN_D);
-        }
-        r
-    }
-
-    fn store_s(&mut self, fd: usize, fr: bool, v: f32, cause: u32) -> FpuResult {
-        let r = self.finish(cause);
-        if r == FpuResult::Ok {
-            self.set32(fd, fr, v.to_bits());
-        }
-        r
-    }
-
-    fn store_d(&mut self, fd: usize, fr: bool, v: f64, cause: u32) -> FpuResult {
-        let r = self.finish(cause);
-        if r == FpuResult::Ok {
-            self.set64(fd, fr, v.to_bits());
-        }
-        r
-    }
-
-    /// Rounds the f64 `exact` (with `err_hint` the sign of any error already in it) to single
-    /// precision under RM, with the overflow, underflow and inexact rules.
-    fn round_store_s(&mut self, fd: usize, fr: bool, exact: f64, err_hint: i32) -> FpuResult {
-        let rm = self.rm();
-        let near = exact as f32;
-        let err = match sign(exact - near as f64) {
-            0 => err_hint,
-            e => e,
-        };
-        let mut cause = if err != 0 { EX_I } else { 0 };
-        let r = if near.is_infinite() && exact.is_finite() {
-            cause |= EX_O | EX_I;
-            overflow_f32(exact < 0.0, rm)
-        } else {
-            adjust_f32(near, err, rm)
-        };
-        if is_denormal_s(r.to_bits()) || (r == 0.0 && exact != 0.0) {
-            return self.underflow_s(fd, fr, exact < 0.0, rm);
-        }
-        self.store_s(fd, fr, r, cause)
-    }
-
-    fn round_store_d(&mut self, fd: usize, fr: bool, near: f64, err: i32) -> FpuResult {
-        let rm = self.rm();
-        let mut cause = if err != 0 { EX_I } else { 0 };
-        let r = if near.is_infinite() {
-            cause |= EX_O | EX_I;
-            overflow_f64(near < 0.0, rm)
-        } else {
-            adjust_f64(near, err, rm)
-        };
-        if is_denormal_d(r.to_bits()) || (r == 0.0 && err != 0) {
-            return self.underflow_d(fd, fr, near.is_sign_negative(), rm);
-        }
-        self.store_d(fd, fr, r, cause)
-    }
-
-    /// A denormal or underflowed result: E unless FS is set with U and I disabled, in which case
-    /// it is flushed (manual Table 7-2) with U and I raised.
-    fn underflow_s(&mut self, fd: usize, fr: bool, neg: bool, rm: Rm) -> FpuResult {
-        if self.fcr31 & FCR31_FS == 0 || self.enables() & (EX_U | EX_I) != 0 {
-            return self.finish(EX_E);
-        }
-        let v = match (rm, neg) {
-            (Rm::Up, false) => f32::MIN_POSITIVE,
-            (Rm::Down, true) => -f32::MIN_POSITIVE,
-            (_, true) => -0.0,
-            _ => 0.0,
-        };
-        self.store_s(fd, fr, v, EX_U | EX_I)
-    }
-
-    fn underflow_d(&mut self, fd: usize, fr: bool, neg: bool, rm: Rm) -> FpuResult {
-        if self.fcr31 & FCR31_FS == 0 || self.enables() & (EX_U | EX_I) != 0 {
-            return self.finish(EX_E);
-        }
-        let v = match (rm, neg) {
-            (Rm::Up, false) => f64::MIN_POSITIVE,
-            (Rm::Down, true) => -f64::MIN_POSITIVE,
-            (_, true) => -0.0,
-            _ => 0.0,
-        };
-        self.store_d(fd, fr, v, EX_U | EX_I)
     }
 }
 
-fn sign_i128(x: i128) -> i32 {
-    x.signum() as i32
+/// An overflowed result per the rounding mode: infinity or the largest finite value.
+fn overflow(fmt: Fmt, neg: bool, rm: Rm) -> Rounded {
+    let to_inf = match rm {
+        Rm::Nearest => true,
+        Rm::Zero => false,
+        Rm::Up => !neg,
+        Rm::Down => neg,
+    };
+    let max = match fmt {
+        Fmt::S => f32::MAX as f64,
+        Fmt::D => f64::MAX,
+    };
+    let mag = if to_inf { f64::INFINITY } else { max };
+    Rounded { bits: to_bits(fmt, if neg { -mag } else { mag }), cause: EX_O | EX_I, tiny: false }
 }
+
+/// A result at least half an ulp beyond the largest finite value. Rounded with an unbounded
+/// exponent it is the next power of two (an overflow) unless it lies below that power and the
+/// mode rounds toward zero: then it is the largest finite value, inexact only (IEEE 754 7.4).
+fn beyond(fmt: Fmt, neg: bool, rm: Rm, below_next: bool) -> Rounded {
+    let toward_zero = match rm {
+        Rm::Nearest => false,
+        Rm::Zero => true,
+        Rm::Up => neg,
+        Rm::Down => !neg,
+    };
+    if !(toward_zero && below_next) {
+        return overflow(fmt, neg, rm);
+    }
+    let max = match fmt {
+        Fmt::S => f32::MAX as f64,
+        Fmt::D => f64::MAX,
+    };
+    Rounded { bits: to_bits(fmt, if neg { -max } else { max }), cause: EX_I, tiny: false }
+}
+
+/// Whether `v + eps` (`e` the sign of a residual smaller than v's ulp) is below 2^`exp` in
+/// magnitude.
+fn below_pow2(v: f64, e: i32, exp: i32) -> bool {
+    let p = 2f64.powi(exp);
+    v.abs() < p || (v.abs() == p && e * sign(v) < 0)
+}
+
+/// 2^128 and the magnitude below which a residual is taken scaled by it: near the bottom of the
+/// binary64 range `x*y - p` (and its kin) fall below the subnormals and would read as exact.
+const SCALE_UP: f64 = 340_282_366_920_938_463_463_374_607_431_768_211_456.0;
+const SMALL: f64 = 1.0e-270;
+
+/// The sign of `x*y - p`, `p` the rounded product.
+fn mul_residual(x: f64, y: f64, p: f64) -> i32 {
+    if p.abs() >= SMALL {
+        return sign(x.mul_add(y, -p));
+    }
+    // Scale the smaller operand (normal, and far from overflowing).
+    let (s, t) = if x.abs() <= y.abs() { (x, y) } else { (y, x) };
+    sign((s * SCALE_UP).mul_add(t, -p * SCALE_UP))
+}
+
+/// The sign of `x - q*y`, `q` the rounded quotient.
+fn div_residual(x: f64, y: f64, q: f64) -> i32 {
+    if x.abs() >= SMALL {
+        return sign((-q).mul_add(y, x));
+    }
+    sign((-q * SCALE_UP).mul_add(y, x * SCALE_UP))
+}
+
+/// The sign of `x - s*s`, `s` the rounded square root.
+fn sqrt_residual(x: f64, s: f64) -> i32 {
+    if x >= SMALL {
+        return sign((-s).mul_add(s, x));
+    }
+    let r = s * 18_446_744_073_709_551_616.0;
+    sign((-r).mul_add(r, x * SCALE_UP))
+}
+
+/// 2^-64: scales a binary64 operation that overflowed the host back into range, exactly.
+const SCALE_DOWN: f64 = 1.0 / 18_446_744_073_709_551_616.0;
 
 #[cfg(test)]
 mod tests {
@@ -665,6 +751,101 @@ mod tests {
 
     fn op(fmt: u32, ft: u32, fs: u32, fd: u32, funct: u32) -> u32 {
         0x4600_0000 & !(31 << 21) | fmt << 21 | ft << 16 | fs << 11 | fd << 6 | funct
+    }
+
+    /// The PCG generators (XSH RR 64/32, and its 128/64 form) of the oorandom crate, seeded the
+    /// way its `new` seeds them: the sequences nemu64-test's randomized COP1 tests draw.
+    struct Pcg32(u64);
+
+    impl Pcg32 {
+        const INC: u64 = (1_442_695_040_888_963_407 << 1) | 1;
+
+        fn new(seed: u64) -> Self {
+            let mut r = Pcg32(0);
+            r.next();
+            r.0 = r.0.wrapping_add(seed);
+            r.next();
+            r
+        }
+
+        fn next(&mut self) -> u32 {
+            let old = self.0;
+            self.0 = old.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(Self::INC);
+            ((((old >> 18) ^ old) >> 27) as u32).rotate_right((old >> 59) as u32)
+        }
+    }
+
+    struct Pcg64(u128);
+
+    impl Pcg64 {
+        const MUL: u128 = 0x2360_ED05_1FC6_5DA4_4385_DF64_9FCC_F645;
+        const INC: u128 = (0x2FE0_E169_FFBD_06E3_5BC3_07BD_4D2F_814F << 1) | 1;
+
+        fn new(seed: u128) -> Self {
+            let mut r = Pcg64(0);
+            r.next();
+            r.0 = r.0.wrapping_add(seed);
+            r.next();
+            r
+        }
+
+        fn next(&mut self) -> u64 {
+            let old = self.0;
+            self.0 = old.wrapping_mul(Self::MUL).wrapping_add(Self::INC);
+            ((((old >> 29) ^ old) >> 58) as u64).rotate_right((old >> 122) as u32)
+        }
+    }
+
+    /// nemu64-test's randomized COP1 hash: `iterations` of `op` on f0, f2 (random bits) into
+    /// f4, cycling the rounding mode and FS, folding in each result and FCR31.
+    fn randomized_hash(op: u32, double: bool, iterations: u32) -> u64 {
+        let (mut r32, mut r64) = (Pcg32::new(0), Pcg64::new(0));
+        let mut f = Fpu::default();
+        let mut hash = 0u64;
+        for i in 0..iterations {
+            f.fcr31 = (i & 1) << 24 | (i >> 1) & 3;
+            if double {
+                f.fgr[0] = r64.next();
+                f.fgr[2] = r64.next();
+            } else {
+                f.fgr[0] = r32.next() as u64;
+                f.fgr[2] = r32.next() as u64;
+            }
+            // The test's handler resumes after a trapping instruction, so f4 is read either way.
+            f.arith(op, true);
+            let result = if double { f.fgr[4] } else { f.fgr[4] & 0xFFFF_FFFF };
+            hash = hash.wrapping_mul(397) ^ result;
+            hash = hash.wrapping_mul(397) ^ f.fcr31 as u64;
+        }
+        hash
+    }
+
+    /// The quick randomized tests of nemu64-test (thelemmy/nemu64-test, MIT), with the hashes
+    /// its source states for the hardware.
+    #[test]
+    fn randomized_hashes_match_nemu64() {
+        let cases = [
+            ("ADD.S", op(16, 2, 0, 4, 0), false, 3000, 0x341a_a5e3_310b_4ab0u64),
+            ("ADD.D", op(17, 2, 0, 4, 0), true, 3000, 0xe888_e60d_c53b_5a03),
+            ("SUB.S", op(16, 2, 0, 4, 1), false, 3000, 0xa56d_beaf_17cd_7173),
+            ("SUB.D", op(17, 2, 0, 4, 1), true, 3000, 0x79d3_b74f_1bc3_ff24),
+            ("MUL.S", op(16, 2, 0, 4, 2), false, 2000, 0x1707_88e9_b03e_2c0a),
+            ("MUL.D", op(17, 2, 0, 4, 2), true, 2000, 0x15e6_d768_53f4_df59),
+            ("DIV.S", op(16, 2, 0, 4, 3), false, 2000, 0x55c6_8396_00fd_0fa2),
+            ("DIV.D", op(17, 2, 0, 4, 3), true, 2000, 0xa2ae_9ba9_a3fe_c554),
+            ("SQRT.S", op(16, 0, 0, 4, 4), false, 2000, 0x0276_c42a_0e3a_11a1),
+            ("SQRT.D", op(17, 0, 0, 4, 4), true, 2000, 0x6cb8_9862_81ef_ca80),
+            ("CVT.S.W", op(20, 0, 0, 4, 32), false, 2000, 0x8ac0_9585_da53_7355),
+            ("CVT.W.S", op(16, 0, 0, 4, 36), false, 2000, 0x41ca_0130_57f7_2659),
+        ];
+        let bad: Vec<String> = cases
+            .iter()
+            .filter_map(|&(name, op, double, n, want)| {
+                let got = randomized_hash(op, double, n);
+                (got != want).then(|| format!("{name}: {got:#018x}, want {want:#018x}"))
+            })
+            .collect();
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     #[test]
@@ -684,6 +865,27 @@ mod tests {
     }
 
     #[test]
+    fn single_add_far_apart_is_inexact_and_rounds_up() {
+        let mut f = Fpu::default();
+        f.set32(0, true, 1e15f32.to_bits());
+        f.set32(1, true, 5e-20f32.to_bits());
+        f.write_control(31, 2); // RP
+        assert_eq!(f.arith(op(16, 1, 0, 2, 0), true), FpuResult::Ok);
+        assert_eq!(f.get32(2, true), 0x5863_5FAA);
+        assert_eq!((f.fcr31 >> 12) & 0x3F, EX_I);
+    }
+
+    #[test]
+    fn inf_minus_inf_is_the_default_nan() {
+        let mut f = Fpu::default();
+        f.set32(0, true, f32::INFINITY.to_bits());
+        f.set32(1, true, f32::NEG_INFINITY.to_bits());
+        f.arith(op(16, 1, 0, 2, 0), true);
+        assert_eq!(f.get32(2, true), QNAN_S);
+        assert_eq!((f.fcr31 >> 12) & 0x3F, EX_V);
+    }
+
+    #[test]
     fn rounding_modes_on_division() {
         let mut f = Fpu::default();
         f.set64(0, true, 1.0f64.to_bits());
@@ -695,7 +897,6 @@ mod tests {
         f.arith(op(17, 1, 0, 2, 3), true);
         let down = f64::from_bits(f.get64(2, true));
         assert_eq!(up, down.next_up());
-        assert!(down < 1.0 / 3.0 || up > 1.0 / 3.0);
     }
 
     #[test]
@@ -725,10 +926,16 @@ mod tests {
         // CVT.W.D of 2^31 overflows: E.
         f.set64(4, true, 2_147_483_648.0f64.to_bits());
         assert_eq!(f.arith(op(17, 0, 4, 5, 36), true), FpuResult::Exception);
+        // An inexact CVT.W with I enabled traps without writing.
+        f.write_control(31, EX_I << 7);
+        f.set64(4, true, 4.5f64.to_bits());
+        f.set32(5, true, 0x1234_5678);
+        assert_eq!(f.arith(op(17, 0, 4, 5, 36), true), FpuResult::Exception);
+        assert_eq!(f.get32(5, true), 0x1234_5678);
     }
 
     #[test]
-    fn compare_sets_c() {
+    fn compare_sets_c_even_when_signaling() {
         let mut f = Fpu::default();
         f.set32(0, true, 1.0f32.to_bits());
         f.set32(1, true, 2.0f32.to_bits());
@@ -736,5 +943,12 @@ mod tests {
         assert!(f.condition());
         f.arith(op(16, 0, 1, 0, 0x3C), true);
         assert!(!f.condition());
+        // A signaling NaN (top mantissa bit set) against 0: unordered, V, C written false.
+        f.fcr31 |= FCR31_C;
+        f.set32(0, true, 0x7FC0_0000);
+        f.set32(1, true, 0);
+        f.arith(op(16, 1, 0, 0, 0x32), true); // C.EQ.S
+        assert!(!f.condition());
+        assert_eq!((f.fcr31 >> 12) & 0x3F, EX_V);
     }
 }

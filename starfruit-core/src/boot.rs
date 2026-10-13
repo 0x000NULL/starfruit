@@ -36,11 +36,12 @@ pub fn hle(cpu: &mut Cpu, sys: &mut System) {
     cpu.r[reg::S6] = sys.cart.cic.seed() as u64;
     cpu.r[reg::S7] = 0;
     cpu.r[reg::SP] = IPL3_SP;
-    // COP0 as a console leaves it after the PIF's stages: the values krom's CP0 and exception
-    // tests (CPUTest/CP0/COP0Register, CPUTest/Exceptions) expect before they touch anything.
-    // Status: CU1, FR, SR (bit 20), KX/SX/UX, kernel mode, interrupts off, normal vectors.
+    // COP0 as a console leaves it after the PIF's stages. Status: CU0, CU1, FR, kernel mode,
+    // 32-bit addressing, interrupts off (nemu64-test's StartupTest; krom's CPUTest/CP0 and
+    // Exceptions expect 241000E0h, which nemu64-test documents as an EverDrive64 bug). The rest:
+    // the power-on values both suites agree on.
     let c = &mut cpu.cop0;
-    c.status = 0x2410_00E0;
+    c.status = 0x3400_0000;
     c.cause = 0xB000_007C;
     c.epc = u64::MAX;
     c.error_epc = u64::MAX;

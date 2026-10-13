@@ -38,9 +38,17 @@ fn main() -> ExitCode {
 
 fn headless(cli: &Cli) -> Result<()> {
     let rom = cli.rom.as_ref().ok_or_else(|| anyhow!("--headless needs a cartridge image"))?;
+    let start = std::time::Instant::now();
     let n64 = starfruit_test::run(rom, cli.frames)?;
+    let secs = start.elapsed().as_secs_f64();
     let frame = n64.frame();
     println!("{} frames, {}x{}, hash {:016x}", n64.frames, frame.width, frame.height, starfruit_test::frame_hash(&frame));
+    // Speed (PROGRESS's table): wall time including the load, fields per second, VR4300 MIPS.
+    println!(
+        "{secs:.2} s, {:.1} fields/s, {:.1} MIPS",
+        n64.frames as f64 / secs,
+        n64.cpu.retired as f64 / secs / 1e6
+    );
     if let Some(p) = &cli.dump {
         starfruit_test::write_png(&frame, p)?;
     }

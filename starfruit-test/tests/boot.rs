@@ -1,5 +1,6 @@
 //! M0's gate: Starfruit's own hello.z64 boots through the boot HLE and libdragon's IPL3 (RDRAM
-//! initialization included) and reaches its main loop, which keeps drawing frames.
+//! initialization included) and reaches its main loop, which keeps drawing frames. M1's: the
+//! own CPU test ROM, cputest.z64, passes every check.
 
 use starfruit_test::{frame_hash, repo_root, run};
 
@@ -30,6 +31,18 @@ fn hello_keeps_drawing() {
     // A 16-bit 320-wide picture, Paper at the top-left.
     assert_eq!(f.width, 320);
     assert_eq!(&f.rgba[..3], &[0xF7, 0xEF, 0xE7]);
+}
+
+/// M1's own CPU test ROM: every check in tests/roms/cputest passes.
+#[test]
+fn cputest_passes() {
+    let n64 = run(&repo_root().join("tests/roms/bin/cputest.z64"), 30).unwrap();
+    let tty = n64.tty();
+    let fails: Vec<&str> = tty.lines().filter(|l| l.starts_with("cputest: FAIL")).collect();
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+    let done = tty.lines().find(|l| l.starts_with("cputest: done, "));
+    assert!(done.is_some_and(|l| l.ends_with(", 0 failed")), "tty: {tty}");
+    assert!(tty.matches("cputest: PASS ").count() >= 22, "tty: {tty}");
 }
 
 /// tests/roms/bin is committed: its MANIFEST must match the sources that build it.
