@@ -601,7 +601,8 @@ pub mod tests {
 
     /// Starfruit's audiotest.z64 (tests/roms) plays a sawtooth through the AI: the frontend's
     /// sound is that stream at 44.1 kHz, as long as the emulated time over a long run, with the
-    /// FIFO never more than about a buffer behind (no drift).
+    /// FIFO never more than about a buffer behind (no drift). 1800 fields in release, 600 under
+    /// debug assertions (`long_run`).
     #[test]
     fn the_ai_stream_keeps_the_emulated_time() {
         let dir = temp_dir("audiotest");
@@ -609,7 +610,7 @@ pub mod tests {
         fs::write(&rom, include_bytes!("../../tests/roms/bin/audiotest.z64")).unwrap();
         let mut c = Console::open(&rom).unwrap();
         let mut out = Vec::new();
-        for field in 1..=1800 {
+        for field in 1..=starfruit_test::long_run(1800) {
             c.run_frame();
             c.drain_audio(&mut out);
             assert!(c.sound.behind() <= 2 * 1272 + 2, "field {field}: {} AI frames behind", c.sound.behind());

@@ -152,6 +152,16 @@ pub fn run(path: &Path, frames: u32) -> Result<starfruit_core::N64> {
     Ok(n64)
 }
 
+/// The fields a long-run gate runs: `full` in an optimised build without debug assertions (CI's
+/// release passes, both interpreters), [`SHORT_RUN`] under debug assertions (CI's debug pass,
+/// which keeps the overflow checks on every gate at a length the shared runners can afford).
+pub fn long_run(full: u32) -> u32 {
+    if cfg!(debug_assertions) { full.min(SHORT_RUN) } else { full }
+}
+
+/// A long-run gate's length under debug assertions.
+pub const SHORT_RUN: u32 = 600;
+
 /// The repository root (for the committed test ROMs).
 pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()

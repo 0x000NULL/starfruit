@@ -6,7 +6,7 @@
 
 use starfruit_core::N64;
 use starfruit_core::system::CPU_HZ;
-use starfruit_test::{open, repo_root};
+use starfruit_test::{long_run, open, repo_root};
 
 fn audiotest() -> N64 {
     N64::new(open(&repo_root().join("tests/roms/bin/audiotest.z64")).unwrap(), true)
@@ -44,13 +44,14 @@ fn the_ai_plays_every_sample_in_order() {
 }
 
 /// What the AI has played tracks emulated time: samples = rate x seconds, within the buffers
-/// queued at the moment, at 10 s and at 1 min alike (no drift).
+/// queued at the moment, at 10 s and at 1 min alike (no drift). The minute is run in release
+/// (`long_run`); under debug assertions the first 10 s.
 #[test]
 fn the_ai_keeps_time_over_a_long_run() {
     let mut n = audiotest();
     let mut got = Vec::new();
     let mut worst = 0f64;
-    for field in 1..=3600u32 {
+    for field in 1..=long_run(3600) {
         n.run_frame();
         n.drain_audio(&mut got);
         if field % 600 == 0 {
