@@ -1,0 +1,41 @@
+# Super Mario 64 (USA): from power-on to the file select, then Sound (bottom right) and MONO,
+# which SM64 writes to its EEPROM at once. Ends back on the file select, its button saying MONO.
+# Fields from 0 (starfruit-test::input); the stick is x right, y up.
+
+# the title: START
+[[step]]
+at = 650
+buttons = ["START"]
+frames = 3
+
+# the hand from Mario A down and right onto the Sound button
+[[step]]
+at = 780
+stick = [60, -40]
+frames = 30
+
+[[step]]
+at = 810
+stick = [60, 0]
+frames = 18
+
+[[step]]
+at = 828
+stick = [0, -40]
+frames = 10
+
+[[step]]
+at = 860
+buttons = ["A"]
+frames = 4
+
+# Sound select: the hand up and left onto MONO
+[[step]]
+at = 960
+stick = [-60, 40]
+frames = 24
+
+[[step]]
+at = 1000
+buttons = ["A"]
+frames = 4

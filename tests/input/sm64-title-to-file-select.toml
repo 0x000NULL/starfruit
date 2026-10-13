@@ -1,0 +1,6 @@
+# Super Mario 64 (USA): from power-on to the file select (after a restart, to see what the
+# EEPROM kept).
+[[step]]
+at = 650
+buttons = ["START"]
+frames = 3

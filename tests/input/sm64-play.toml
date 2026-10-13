@@ -1,0 +1,38 @@
+# Super Mario 64 (USA): from power-on into file A, through the intro (A every 30 fields), out of
+# the pipe, then Mario runs toward the castle with the stick and jumps.
+
+[[step]]
+at = 650
+buttons = ["START"]
+frames = 3
+
+# file A
+[[step]]
+at = 800
+buttons = ["A"]
+frames = 3
+
+# Peach's letter and Lakitu's flight
+[[step]]
+at = 900
+buttons = ["A"]
+frames = 3
+every = 30
+until = 3600
+
+# run: away from the camera, then up and right, then a jump
+[[step]]
+at = 3620
+stick = [0, 80]
+frames = 90
+
+[[step]]
+at = 3710
+stick = [70, 40]
+frames = 60
+
+[[step]]
+at = 3770
+stick = [0, 80]
+buttons = ["A"]
+frames = 8
