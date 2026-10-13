@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="504" height="300" viewBox="0 0 504 300" fill="none" stroke="#1A1A1A" stroke-width="1.5">
+  <!-- Settings > Controls: the Nintendo 64 controller from above, drawn like a manual (no logos,
+       no marks): three grips, the D-pad on the left, the stick and START in the middle, A, B and
+       the four C buttons on the right, L and R on the shoulders, the Z trigger under the middle
+       grip (shaded). Leader lines end at x=126 (left callouts, right-aligned keycaps end there)
+       and x=378 (right callouts start there). Callout rows, top y of each 22px keycap row: left
+       L 20, Z 56, Stick / D-pad 124 (label) / 146 (keys); right R 20, C-Up 56, C-Right 92,
+       C-Left 128, C-Down 164, B 200, A 236, START 272. Red dots mark the button each leader
+       points at. -->
+  <rect x="152" y="46" width="56" height="10" rx="4" fill="#E7E0CF"/>
+  <rect x="296" y="46" width="56" height="10" rx="4" fill="#E7E0CF"/>
+  <path d="M160 64C200 52 304 52 344 64C362 70 370 84 368 104C366 150 362 196 352 224C344 244 322 244 318 224C314 200 306 186 292 182C282 184 278 196 276 214C272 244 232 244 228 214C226 196 222 184 212 182C198 186 190 200 186 224C182 244 160 244 152 224C142 196 138 150 136 104C134 84 142 70 160 64Z" fill="#F4EFE3"/>
+  <rect x="240" y="210" width="24" height="12" rx="4" fill="#E7E0CF"/>
+  <path d="M166 90h12v8h8v12h-8v8h-12v-8h-8v-12h8z" fill="#E7E0CF"/>
+  <circle cx="252" cy="150" r="14"/><circle cx="252" cy="150" r="7" fill="#E7E0CF"/>
+  <circle cx="252" cy="100" r="6"/>
+  <circle cx="298" cy="110" r="7"/>
+  <circle cx="312" cy="128" r="8"/>
+  <circle cx="338" cy="88" r="5"/><circle cx="350" cy="100" r="5"/><circle cx="326" cy="100" r="5"/><circle cx="338" cy="112" r="5"/>
+  <g stroke-width="1">
+    <path d="M180 51 L126 31"/><path d="M246 216 L126 67"/><path d="M172 104 L126 157"/>
+    <path d="M324 51 L378 31"/><path d="M338 88 L378 67"/><path d="M350 100 L378 103"/>
+    <path d="M326 100 L378 139"/><path d="M338 112 L378 175"/><path d="M298 110 L378 211"/>
+    <path d="M312 128 L378 247"/><path d="M252 100 L378 283"/>
+  </g>
+  <g fill="#C8322A" stroke="none">
+    <circle cx="180" cy="51" r="2.6"/><circle cx="246" cy="216" r="2.6"/><circle cx="172" cy="104" r="2.6"/>
+    <circle cx="324" cy="51" r="2.6"/><circle cx="338" cy="88" r="2.6"/><circle cx="350" cy="100" r="2.6"/>
+    <circle cx="326" cy="100" r="2.6"/><circle cx="338" cy="112" r="2.6"/><circle cx="298" cy="110" r="2.6"/>
+    <circle cx="312" cy="128" r="2.6"/><circle cx="252" cy="100" r="2.6"/>
+  </g>
+</svg>

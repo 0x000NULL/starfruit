@@ -1,49 +1,87 @@
-//! `starfruit`: the desktop player. Until M3 only the headless runner exists: it boots the
-//! cartridge, runs `--frames` fields and prints the frame hash, optionally dumping the picture.
+//! Starfruit: Fruit Basket No. 5, a Nintendo 64 emulator. The desktop player for
+//! starfruit-core: minifb window, cpal audio, gilrs gamepads, and the GUI of the Fruit Basket
+//! emulators (library, the game window with its pause panel, save states, settings) on the shared
+//! `fruit-basket` crates, ported from Fig's.
 //!
-//! `--headless --frames N [--dump out.png] [--serial] <rom>`. `--bench N <rom>` measures the core's speed
-//! in one line, as the siblings' benches do: `bench <title> fields=N fps=F speed=Sx worst=Wms
-//! worst60=Wms p50=Wms p90=Wms p99=Wms p999=Wms misses_q1=M misses_q2=M misses_q3=M
-//! slack_q2=Sms hash=H` (worst60 and the percentiles over fields 61..N; the VI picture is taken
-//! every field, as when playing). The misses are the frame-queue gate (2026-10-13),
-//! simulated from the measured field costs (`queue`): a 59.94 Hz presenter with Q fields of lead.
-//! Exit status: 0 ok, 2 error.
+//! Layout: `app` (screens and the game session), `runner` (the frame queue: emulation on its own
+//! thread up to 2 fields ahead of the display), `ui` (basket-ui: window-resolution rendering),
+//! `window` (minifb, input snapshot, full screen), `input` (controller 1: buttons and the stick),
+//! `glue` (starfruit-core behind the generic traits: the 4:3 picture, the cartridge save),
+//! `pixels` (BGR555 and the brand marks), `debug_ui` (hotkeys, register dump, screenshots, title
+//! bar), `config` (CLI + constants).
+//!
+//! `--headless --frames N [--input s.toml] [--dump out.png] [--serial] <rom>` runs without a
+//! window and prints the frame hash and the speed; `--bench N [--input s.toml] <rom>` measures
+//! the core's speed in one line: `bench <title> fields=N fps=F speed=Sx worst=Wms worst60=Wms
+//! p50=Wms p90=Wms p99=Wms p999=Wms misses_q1=M misses_q2=M misses_q3=M slack_q2=Sms hash=H`
+//! (worst60 and the percentiles over fields 61..N; the VI picture is taken every field, as when
+//! playing). The misses are the frame-queue gate (2026-10-13), simulated from the measured
+//! field costs (`queue`): a 59.94 Hz presenter with Q fields of lead. Exit status: 0 ok, 2 error.
+//!
+//! Default keys (controller 1): X=A Z=B A=Z Q=L W=R Enter=START I/K/J/L=C-Up/Down/Left/Right, the
+//! arrows push the stick (Left Shift: half way). Esc pause; F5 save state; F7 load state; Tab fast
+//! forward; F11 full screen; F2 save states; F4 reset; F6 write the save file now; N field step
+//! (paused); F10 dump registers; F12 screenshot. Gamepad by position: South=A West=B, left
+//! trigger Z, bumpers L/R, North=C-Up East=C-Right right trigger=C-Down Select=C-Left, the left
+//! stick is the stick and the right stick the C buttons, D-pad, Start. Keys and pad buttons are
+//! rebindable in Settings.
+//!
+//! The cartridge save (EEPROM) is `<data dir>/starfruit/saves/<rom stem>.eep`
+//! (`%APPDATA%\starfruit\saves` on Windows). Nothing is written beside the cartridges but the save
+//! states the launcher contract names there (`<stem>.sN.state`/`.png`). Loading a state never
+//! takes the save file back in time.
+
+mod app;
+mod brand;
+mod config;
+mod debug_ui;
+mod glue;
+mod input;
+mod overlay;
+mod pixels;
+mod render_tests;
+mod runner;
+mod screens;
+mod settings;
+mod window;
+
+// the generic half of the frontend (fruit-basket), under the module names Crabapple uses
+use basket_app::{audio, icon, library, pacing, prefs, saves, slots};
+use basket_ui as ui;
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
-use std::path::PathBuf;
+use config::Cli;
+use starfruit_test::input::InputScript;
 use std::process::ExitCode;
+use std::time::Instant;
 
-#[derive(Parser)]
-#[command(name = "starfruit", about = "Starfruit, a Nintendo 64 emulator")]
-struct Cli {
-    /// A cartridge image (.z64, .n64, .v64, or one of them in a .zip).
-    rom: Option<PathBuf>,
-    /// Run without a window.
-    #[arg(long)]
-    headless: bool,
-    /// Frames to run headless.
-    #[arg(long, default_value_t = 60)]
-    frames: u32,
-    /// Write the last frame as a PNG (headless).
-    #[arg(long)]
-    dump: Option<PathBuf>,
-    /// Run N fields unpaced and print the speed line (scripts/bench-m8.sh).
-    #[arg(long, value_name = "N")]
-    bench: Option<u32>,
-    /// Run the RDP on the emulation thread instead of its worker (the frames are the same).
-    #[arg(long)]
-    serial: bool,
+/// macOS: ask the scheduler for the performance cores. The emulation runs on this thread (and
+/// the frame queue's), and at the default QoS it can be parked on an efficiency core or preempted
+/// for tens of milliseconds. The iOS app's emulation thread does the same.
+#[cfg(target_os = "macos")]
+fn performance_cores() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    // SAFETY: plain FFI call on the current thread with constant arguments.
+    let r = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    if r != 0 {
+        eprintln!("warning: could not raise the thread's QoS ({r})");
+    }
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    performance_cores();
     let cli = Cli::parse();
     let r = if cli.bench.is_some() {
         bench(&cli)
     } else if cli.headless {
         headless(&cli)
     } else {
-        Err(anyhow!("the window arrives at M3; use --headless"))
+        run(&cli)
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -54,14 +92,22 @@ fn main() -> ExitCode {
     }
 }
 
+fn input_script(cli: &Cli) -> Result<InputScript> {
+    Ok(match &cli.input {
+        Some(p) => InputScript::load(p)?,
+        None => InputScript::default(),
+    })
+}
+
+/// `--headless`: run the cartridge for `--frames` fields with the input script, print the frame
+/// hash and the speed, optionally dump the picture.
 fn headless(cli: &Cli) -> Result<()> {
     let rom = cli.rom.as_ref().ok_or_else(|| anyhow!("--headless needs a cartridge image"))?;
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let mut n64 = starfruit_core::N64::new(starfruit_test::open(rom)?, true);
     n64.set_serial_rdp(cli.serial);
-    for _ in 0..cli.frames {
-        n64.run_frame();
-    }
+    let script = input_script(cli)?;
+    starfruit_test::input::run_with_input(&mut n64, &script, 0, cli.frames, |_, _| {})?;
     let secs = start.elapsed().as_secs_f64();
     let frame = n64.frame();
     println!("{} frames, {}x{}, hash {:016x}", n64.frames, frame.width, frame.height, starfruit_test::frame_hash(&frame));
@@ -81,23 +127,27 @@ fn headless(cli: &Cli) -> Result<()> {
 
 /// `--bench N`: N fields unpaced, the picture taken every field, then one line: title, fields,
 /// fields per second, speed against NTSC (60), the worst field time (overall and after field
-/// 60), the 50th, 90th, 99th and 99.9th percentile field times after field 60, the frame hash.
+/// 60), the 50th, 90th, 99th and 99.9th percentile field times after field 60, the frame-queue
+/// misses at Q = 1, 2, 3 and the smallest margin at Q = 2, the frame hash.
 fn bench(cli: &Cli) -> Result<()> {
     let rom = cli.rom.as_ref().ok_or_else(|| anyhow!("--bench needs a cartridge image"))?;
     let fields = cli.bench.unwrap_or(600);
     let mut n64 = starfruit_core::N64::new(starfruit_test::open(rom)?, true);
     n64.set_serial_rdp(cli.serial);
+    let script = input_script(cli)?;
     let (mut worst, mut worst60) = (0f64, 0f64);
     let mut steady = Vec::with_capacity(fields as usize);
-    let t0 = std::time::Instant::now();
+    let t0 = Instant::now();
     let mut last = t0;
     let mut frame = n64.frame();
     // What each field cost, in seconds (the frame-queue simulation).
     let mut costs = Vec::with_capacity(fields as usize);
     for f in 1..=fields {
+        let (buttons, stick) = script.input(f - 1)?;
+        n64.set_pad(buttons, stick);
         n64.run_frame();
         frame = n64.frame();
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let dt = (now - last).as_secs_f64();
         costs.push(dt);
         worst = worst.max(dt);
@@ -146,6 +196,7 @@ const PERIOD: f64 = 1001.0 / 60_000.0;
 /// and emulation may start field i only once field i - q has been shown, so it never banks more
 /// than q fields: start_i = max(finish_(i-1), i x PERIOD), finish_i = start_i + cost_i, the first
 /// field starting at 0. Returns the misses (finish_i > P_i) and the smallest slack P_i - finish_i.
+/// `runner` is this rule running for real.
 fn queue(costs: &[f64], q: usize) -> (usize, f64) {
     let (mut finish, mut misses, mut slack) = (0f64, 0, f64::INFINITY);
     for (i, &c) in costs.iter().enumerate() {
@@ -155,6 +206,51 @@ fn queue(costs: &[f64], q: usize) -> (usize, f64) {
         slack = slack.min(due - finish);
     }
     (misses, slack)
+}
+
+/// The windowed player.
+fn run(cli: &Cli) -> Result<()> {
+    let mut app = app::App::new(cli)?;
+    let (w, h) = app.initial_window_size();
+    let title = match &app.session {
+        Some(s) => s.title(),
+        None => config::APP_NAME.to_string(),
+    };
+    if app.session.is_none() {
+        println!("library: {} folder(s)", app.library.folders().len());
+    }
+    let mut video = if cli.fullscreen { window::Video::new_fullscreen(&title, w, h)? } else { window::Video::new(&title, w, h)? };
+    video.set_brand_icon(app::App::cache_dir().as_deref());
+    let (vw, vh) = video.size();
+    println!("window: {vw}x{vh}{}", if cli.fullscreen { " (fullscreen)" } else { "" });
+    let mut pads = basket_app::pads::Gamepads::new(app.settings.ports());
+
+    while video.is_open() && !app.quit {
+        let polls = pads.poll_ports(&[&app.padmap]);
+        app.pad_axes = pads.axes(0);
+        app.pad_mask = polls.first().map(|p| p.mask).unwrap_or(0);
+        let input = video.gather_input(&app.keymap, &polls, Instant::now());
+        app.update(&input, &video)?;
+        if app.quit {
+            break;
+        }
+        if app.fullscreen_request {
+            app.fullscreen_request = false;
+            let on = !video.is_fullscreen();
+            if let Err(e) = video.set_fullscreen(on) {
+                eprintln!("full screen: {e:#}");
+            }
+        }
+        if app.settings_dirty {
+            app.apply_settings();
+            pads.set_ports(app.settings.ports());
+        }
+        app.render(&mut video)?;
+        app.pace();
+    }
+    let size = video.windowed_size();
+    app.shutdown(size);
+    Ok(())
 }
 
 #[cfg(test)]

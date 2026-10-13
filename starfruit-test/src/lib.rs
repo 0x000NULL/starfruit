@@ -1,5 +1,6 @@
 //! The harness library: where the test ROMs and commercial carts live, and opening images.
 
+pub mod input;
 pub mod krom;
 
 use anyhow::{Context, Result, bail};

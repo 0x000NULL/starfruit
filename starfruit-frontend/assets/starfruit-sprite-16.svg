@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">
+<!-- Starfruit's 16 px pixel mark, drawn from docs/branding/logo/starfruit-mark-small.svg (the -small mark: below 32 px). The five-pointed slice, the skin in ink, five seeds round the core. Pixel palette (basket-ui tokens::pixel): ink, cream, red (seeds only). -->
+<path fill="#181818" d="M7 0h1v1h-1zM6 1h1v1h-1zM8 1h1v1h-1zM6 2h1v1h-1zM8 2h1v1h-1zM5 3h1v1h-1zM9 3h1v1h-1zM5 4h1v1h-1zM9 4h1v1h-1zM0 5h6v1h-6zM9 5h6v1h-6zM1 6h1v1h-1zM13 6h1v1h-1zM2 7h1v1h-1zM12 7h1v1h-1zM3 8h1v1h-1zM11 8h1v1h-1zM3 9h1v1h-1zM11 9h1v1h-1zM2 10h1v1h-1zM12 10h1v1h-1zM2 11h1v1h-1zM7 11h1v1h-1zM12 11h1v1h-1zM1 12h1v1h-1zM6 12h1v1h-1zM8 12h1v1h-1zM13 12h1v1h-1zM1 13h1v1h-1zM5 13h1v1h-1zM9 13h1v1h-1zM13 13h1v1h-1zM1 14h1v1h-1zM3 14h1v1h-1zM11 14h1v1h-1zM13 14h1v1h-1zM1 15h2v1h-2zM12 15h2v1h-2z"/>
+<path fill="#F0E8D8" d="M7 1h1v1h-1zM7 2h1v1h-1zM6 3h3v1h-3zM6 4h3v1h-3zM6 5h1v1h-1zM8 5h1v1h-1zM2 6h11v1h-11zM3 7h1v1h-1zM5 7h5v1h-5zM11 7h1v1h-1zM4 8h7v1h-7zM4 9h7v1h-7zM3 10h2v1h-2zM6 10h3v1h-3zM10 10h2v1h-2zM3 11h4v1h-4zM8 11h4v1h-4zM2 12h4v1h-4zM9 12h4v1h-4zM2 13h3v1h-3zM10 13h3v1h-3zM2 14h1v1h-1zM12 14h1v1h-1z"/>
+<path fill="#D03828" d="M7 5h1v1h-1zM4 7h1v1h-1zM10 7h1v1h-1zM5 10h1v1h-1zM9 10h1v1h-1z"/>
+</svg>
