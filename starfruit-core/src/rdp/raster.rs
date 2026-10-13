@@ -418,6 +418,7 @@ impl Rdp {
         let y0px = (p.yh >> 2) as i64;
         let y0 = (p.yh & !3) as i64;
         let copy = self.modes.cycle == CYCLE_COPY;
+        let needs = self.tex_needs();
         self.walk(p, mem, |rdp, mem, x, y, _cvg16, cvg8| {
             // The attributes at this pixel: along the major edge to the row, then across.
             let rows = y as i64 - y0px;
@@ -462,7 +463,7 @@ impl Rdp {
                 ((at(&p.attr[Z]) >> 13).clamp(0, 0x3FFFF) as u32, (p.dz >> 13).min(0xFFFF) as u32)
             };
             let px = Pixel { x, y, cvg: cvg8, shade, s, t, z, dz };
-            rdp.pixel(mem, &px, p.tile);
+            rdp.pixel(mem, &px, p.tile, needs);
         });
     }
 
@@ -555,15 +556,22 @@ impl Rdp {
         out
     }
 
-    fn pixel(&mut self, mem: &mut [u8], px: &Pixel, tile: usize) {
-        let m = self.modes;
+    /// Which textures the combiner reads (TEX0, TEX1): fixed for a primitive, so `walk_shaded`
+    /// asks once.
+    fn tex_needs(&self) -> (bool, bool) {
         let uses = |cyc: usize, v: u8| {
             let s = self.cc[cyc];
             s[0] == v || s[1] == v || s[3] == v || s[2] == v || s[2] == v + 7 || s[4] == v || s[5] == v || s[6] == v || s[7] == v
         };
-        let two = m.cycle == CYCLE_2;
+        let two = self.modes.cycle == CYCLE_2;
         let need0 = uses(1, 1) || (two && (uses(0, 1) || uses(1, 2)));
         let need1 = uses(1, 2) || (two && (uses(0, 2) || uses(1, 1)));
+        (need0, need1)
+    }
+
+    fn pixel(&mut self, mem: &mut [u8], px: &Pixel, tile: usize, (need0, need1): (bool, bool)) {
+        let m = self.modes;
+        let two = m.cycle == CYCLE_2;
         let tex0 = if need0 { self.sample(tile, px.s, px.t) } else { [0; 4] };
         let tex1 = if need1 { self.sample(tile + 1, px.s, px.t) } else { [0; 4] };
         // LOD_FRACTION with LOD off: krom's texture rectangles multiply alpha by it and draw opaque.
