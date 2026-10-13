@@ -5,10 +5,12 @@
 //! `mod.rs` holds the state the commands set and the TMEM loads; `raster.rs` walks edges and runs
 //! the pixel pipeline; `tex.rs` samples TMEM. The rasteriser's rules come from the command docs and
 //! from what the hardware-checked test suites assert (nemu64-test's triangle tests, krom's
-//! reference pictures), each noted where it is used.
+//! reference pictures), each noted where it is used. `unit.rs` runs it on the emulation thread or
+//! on a worker thread (`RdpUnit`).
 
 mod raster;
 mod tex;
+pub mod unit;
 
 /// A tile descriptor (Set Tile, Set Tile Size).
 #[derive(Clone, Copy, Default)]
@@ -79,7 +81,7 @@ pub struct Modes {
 }
 
 impl Modes {
-    fn decode(w: u64) -> Modes {
+    pub(crate) fn decode(w: u64) -> Modes {
         let b = |n: u32| (w >> n) & 1 != 0;
         let f = |n: u32, m: u64| ((w >> n) & m) as u8;
         Modes {
@@ -205,29 +207,29 @@ impl Rdp {
         }
     }
 
-    /// Takes one command word; true when a Sync Full completed (the DP interrupt).
-    pub fn push(&mut self, w: u64, mem: &mut [u8]) -> bool {
+    /// Takes one command word; true when a Sync Full completed (the DP interrupt). A load command
+    /// reads its texels from `snap` when given (the worker thread: what RDRAM held when the
+    /// command arrived), else from `mem`.
+    pub fn push(&mut self, w: u64, mem: &mut [u8], snap: Option<&unit::Snap>) -> bool {
         self.cmd.push(w);
         let id = (self.cmd[0] >> 56) as u8 & 0x3F;
-        let len = match id {
-            0x08..=0x0F => 4 + if id & 4 != 0 { 8 } else { 0 } + if id & 2 != 0 { 8 } else { 0 } + if id & 1 != 0 { 2 } else { 0 },
-            0x24 | 0x25 => 2,
-            _ => 1,
-        };
-        if self.cmd.len() < len {
+        if self.cmd.len() < cmd_len(id) {
             return false;
         }
         if self.trace {
             eprintln!("rdp {id:02x}: {}", self.cmd.iter().map(|w| format!("{w:016x}")).collect::<Vec<_>>().join(" "));
         }
         let cmd = std::mem::take(&mut self.cmd);
-        let full = self.execute(id, &cmd, mem);
+        let full = self.execute(id, &cmd, mem, snap);
         self.cmd = cmd;
         self.cmd.clear();
         full
     }
 
-    fn execute(&mut self, id: u8, c: &[u64], mem: &mut [u8]) -> bool {
+    fn execute(&mut self, id: u8, c: &[u64], mem: &mut [u8], snap: Option<&unit::Snap>) -> bool {
+        fn src<'a>(snap: Option<&'a unit::Snap>, mem: &'a [u8]) -> Src<'a> {
+            snap.map_or(Src::Mem(mem), Src::Snap)
+        }
         let w = c[0];
         let f = |n: u32, m: u64| ((w >> n) & m) as u32;
         match id {
@@ -268,7 +270,7 @@ impl Rdp {
                 self.prim_dz = f(0, 0xFFFF) as u16;
             }
             0x2F => self.modes = Modes::decode(w),
-            0x30 => self.load_tlut(w, mem),
+            0x30 => self.load_tlut(w, &src(snap, mem)),
             0x32 => {
                 let t = &mut self.tiles[f(24, 7) as usize];
                 t.sl = f(44, 0xFFF) as i32;
@@ -276,8 +278,8 @@ impl Rdp {
                 t.sh = f(12, 0xFFF) as i32;
                 t.th = f(0, 0xFFF) as i32;
             }
-            0x33 => self.load_block(w, mem),
-            0x34 => self.load_tile(w, mem),
+            0x33 => self.load_block(w, &src(snap, mem)),
+            0x34 => self.load_tile(w, &src(snap, mem)),
             0x35 => {
                 let t = &mut self.tiles[f(24, 7) as usize];
                 t.fmt = f(53, 7) as u8;
@@ -339,7 +341,7 @@ impl Rdp {
 
     /// Load Tile: a rectangle of the texture image into the tile's TMEM rows (odd rows have their
     /// 32-bit words swapped; 32-bit RGBA and YUV split across the two TMEM halves).
-    fn load_tile(&mut self, w: u64, mem: &[u8]) {
+    fn load_tile(&mut self, w: u64, mem: &Src) {
         let (ti, sl, tl, sh, th) = Self::load_args(w);
         let tile = &mut self.tiles[ti];
         (tile.sl, tile.tl, tile.sh, tile.th) = (sl, tl, sh, th);
@@ -361,8 +363,8 @@ impl Rdp {
                         let src = img.addr + ((t as u32 * (img.width) + s as u32) << 2);
                         let a = ((dst + (s - s0) as u32 * 2) ^ swap) & 0x7FF;
                         for i in 0..2 {
-                            self.tmem[(a + i) as usize] = rd8(mem, src + i);
-                            self.tmem[(a + 0x800 + i) as usize] = rd8(mem, src + 2 + i);
+                            self.tmem[(a + i) as usize] = mem.rd8(src + i);
+                            self.tmem[(a + 0x800 + i) as usize] = mem.rd8(src + 2 + i);
                         }
                     }
                 }
@@ -373,10 +375,10 @@ impl Rdp {
                         let src = img.addr + ((t as u32 * img.width + s as u32) << 1);
                         let a = ((dst + (s - s0) as u32) ^ swap) & 0x7FF;
                         let b = (a + 1) & 0x7FF;
-                        self.tmem[a as usize] = rd8(mem, src);
-                        self.tmem[b as usize] = rd8(mem, src + 2);
-                        self.tmem[(a + 0x800) as usize] = rd8(mem, src + 1);
-                        self.tmem[(b + 0x800) as usize] = rd8(mem, src + 3);
+                        self.tmem[a as usize] = mem.rd8(src);
+                        self.tmem[b as usize] = mem.rd8(src + 2);
+                        self.tmem[(a + 0x800) as usize] = mem.rd8(src + 1);
+                        self.tmem[(b + 0x800) as usize] = mem.rd8(src + 3);
                         s += 2;
                     }
                 }
@@ -386,7 +388,7 @@ impl Rdp {
                     let n = ((s1 - s0 + 1) as u32 * bits).div_ceil(8);
                     for i in 0..n {
                         let a = ((dst + i) ^ swap) & 0xFFF;
-                        self.tmem[a as usize] = rd8(mem, src + i);
+                        self.tmem[a as usize] = mem.rd8(src + i);
                     }
                 }
             }
@@ -395,7 +397,7 @@ impl Rdp {
 
     /// Load Block: contiguous texels into TMEM; a word's row parity (its swap) comes from the dxt
     /// counter, one step per 64-bit TMEM word.
-    fn load_block(&mut self, w: u64, mem: &[u8]) {
+    fn load_block(&mut self, w: u64, mem: &Src) {
         let (ti, sl, tl, sh, dxt) = Self::load_args(w);
         let tile = &mut self.tiles[ti];
         (tile.sl, tile.tl, tile.sh, tile.th) = (sl, tl, sh, dxt);
@@ -418,8 +420,8 @@ impl Rdp {
                 let swap = odd(off >> 2) * 4;
                 let a = ((base + off) ^ swap) & 0x7FF;
                 for j in 0..2 {
-                    self.tmem[(a + j) as usize] = rd8(mem, src + i * 4 + j);
-                    self.tmem[(a + 0x800 + j) as usize] = rd8(mem, src + i * 4 + 2 + j);
+                    self.tmem[(a + j) as usize] = mem.rd8(src + i * 4 + j);
+                    self.tmem[(a + 0x800 + j) as usize] = mem.rd8(src + i * 4 + 2 + j);
                 }
             }
         } else {
@@ -427,13 +429,13 @@ impl Rdp {
             for i in 0..n {
                 let swap = odd(i >> 3) * 4;
                 let a = ((base + i) ^ swap) & 0xFFF;
-                self.tmem[a as usize] = rd8(mem, src + i);
+                self.tmem[a as usize] = mem.rd8(src + i);
             }
         }
     }
 
     /// Load TLUT: 16-bit entries, each written four times (one per TMEM bank).
-    fn load_tlut(&mut self, w: u64, mem: &[u8]) {
+    fn load_tlut(&mut self, w: u64, mem: &Src) {
         let (ti, sl, tl, sh, th) = Self::load_args(w);
         let tile = &mut self.tiles[ti];
         (tile.sl, tile.tl, tile.sh, tile.th) = (sl, tl, sh, th);
@@ -444,7 +446,7 @@ impl Rdp {
         for t in t0..=t1 {
             for s in s0..=s1 {
                 let src = img.addr + ((t as u32 * img.width + s as u32) << 1);
-                let (hi, lo) = (rd8(mem, src), rd8(mem, src + 1));
+                let (hi, lo) = (mem.rd8(src), mem.rd8(src + 1));
                 for k in 0..4 {
                     let a = ((dst + k * 2) & 0xFFF) as usize;
                     self.tmem[a] = hi;
@@ -456,8 +458,33 @@ impl Rdp {
     }
 }
 
-fn image(w: u64) -> Image {
+pub(crate) fn image(w: u64) -> Image {
     Image { fmt: ((w >> 53) & 7) as u8, size: ((w >> 51) & 3) as u8, width: ((w >> 32) & 0x3FF) as u32 + 1, addr: (w & 0xFF_FFFF) as u32 }
+}
+
+/// The words a command takes, by its id (triangles by their shade, texture and Z flags).
+pub(crate) fn cmd_len(id: u8) -> usize {
+    match id {
+        0x08..=0x0F => 4 + if id & 4 != 0 { 8 } else { 0 } + if id & 2 != 0 { 8 } else { 0 } + if id & 1 != 0 { 2 } else { 0 },
+        0x24 | 0x25 => 2,
+        _ => 1,
+    }
+}
+
+/// Where a load command reads its texels: RDRAM, or a snapshot of the bytes it reads.
+pub(crate) enum Src<'a> {
+    Mem(&'a [u8]),
+    Snap(&'a unit::Snap),
+}
+
+impl Src<'_> {
+    #[inline]
+    fn rd8(&self, a: u32) -> u8 {
+        match self {
+            Src::Mem(m) => rd8(m, a),
+            Src::Snap(s) => s.rd8(a),
+        }
+    }
 }
 
 #[inline]

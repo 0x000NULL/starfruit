@@ -79,9 +79,9 @@ pub trait Bus {
     fn take_stall(&mut self) -> u32 {
         0
     }
-    /// RDRAM as plain bytes from physical address 0, when a word read there is exactly a read of
-    /// these bytes with no side effects or stall: instruction fetches then read it directly.
-    fn ram(&self) -> Option<&[u8]> {
+    /// `n` bytes of RDRAM at `paddr` as plain bytes, when reading them is exactly a read of these
+    /// bytes with no side effects, stall or wait: instruction fetches then read them directly.
+    fn ram_bytes(&self, _paddr: u32, _n: usize) -> Option<&[u8]> {
         None
     }
 }
@@ -318,7 +318,7 @@ impl Cpu {
             return false;
         }
         let p = (f.ppage | (pc as u32 & 0xFFF)) as usize;
-        let Some(w) = bus.ram().and_then(|m| m.get(p..p + 8)) else { return false };
+        let Some(w) = bus.ram_bytes(p as u32, 8) else { return false };
         let op = u32::from_be_bytes(w[..4].try_into().unwrap());
         let slot = u32::from_be_bytes(w[4..].try_into().unwrap());
         p + 8 <= 0x03F0_0000 && op & 0xFC00_FFFF == 0x1000_FFFF && (op >> 21) & 31 == (op >> 16) & 31 && slot == 0
@@ -425,7 +425,7 @@ impl Cpu {
         };
         let paddr = if self.cop0.reverse_endian() { paddr ^ 4 } else { paddr };
         if paddr < 0x03F0_0000
-            && let Some(w) = bus.ram().and_then(|m| m.get(paddr as usize..paddr as usize + 4))
+            && let Some(w) = bus.ram_bytes(paddr, 4)
         {
             return Ok(u32::from_be_bytes(w.try_into().unwrap()));
         }

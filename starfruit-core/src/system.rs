@@ -9,7 +9,7 @@
 use crate::cart::{Cart, Cic};
 use crate::cic6105;
 use crate::cpu::{Bus, BusError, Size};
-use crate::rdp::Rdp;
+use crate::rdp::unit::RdpUnit;
 use crate::rdram::Rdram;
 
 /// The CPU clock (PClock), Hz.
@@ -192,7 +192,8 @@ pub struct System {
     pub ri: Ri,
     pub sp: Sp,
     pub dp: Dp,
-    pub rdp: Rdp,
+    /// The RDP, serial or on its worker thread (`rdp::unit`).
+    pub rdp: RdpUnit,
     pub pif_ram: [u8; 64],
     pub isviewer: Vec<u8>,
     /// What the guest printed through ISViewer.
@@ -226,7 +227,7 @@ impl System {
             ri: Ri::default(),
             sp: Sp::default(),
             dp: Dp::default(),
-            rdp: Rdp::new(if expansion_pak { 8 << 20 } else { 4 << 20 }),
+            rdp: RdpUnit::new(if expansion_pak { 8 << 20 } else { 4 << 20 }),
             pif_ram: [0; 64],
             isviewer: vec![0; ISV_SIZE as usize],
             tty: String::new(),
@@ -334,12 +335,16 @@ impl System {
 
     // ---- RDRAM ---------------------------------------------------------------------------------
 
-    fn rdram_read(&self, addr: u32, size: Size) -> u64 {
+    // Every access below first lets the RDP worker finish any draw that may write its bytes
+    // (`RdpUnit::guard`; free when nothing is pending).
+
+    fn rdram_read(&mut self, addr: u32, size: Size) -> u64 {
         let n = size as usize;
         if self.rdram.plain {
             let a = addr as usize;
-            if let Some(b) = self.rdram.mem.get(a..a + n) {
-                return b.iter().fold(0, |v, &x| v << 8 | x as u64);
+            if a + n <= self.rdram.mem.len() {
+                self.rdp.guard(&mut self.rdram.mem, a as u32, (a + n) as u32);
+                return self.rdram.mem[a..a + n].iter().fold(0, |v, &x| v << 8 | x as u64);
             }
             return 0;
         }
@@ -347,7 +352,10 @@ impl System {
             return 0;
         }
         match self.rdram.slot(addr) {
-            Some(a) => self.rdram.mem[a..a + n].iter().fold(0, |v, &x| v << 8 | x as u64),
+            Some(a) => {
+                self.rdp.guard(&mut self.rdram.mem, a as u32, (a + n) as u32);
+                self.rdram.mem[a..a + n].iter().fold(0, |v, &x| v << 8 | x as u64)
+            }
             None => 0,
         }
     }
@@ -357,6 +365,7 @@ impl System {
         let slot =
             if self.rdram.plain { ((addr as usize) + n <= self.rdram.mem.len()).then_some(addr as usize) } else { self.rdram.slot(addr) };
         if let Some(a) = slot {
+            self.rdp.guard(&mut self.rdram.mem, a as u32, (a + n) as u32);
             for (i, b) in self.rdram.mem[a..a + n].iter_mut().enumerate() {
                 *b = (value >> ((n - 1 - i) * 8)) as u8;
             }
@@ -365,20 +374,24 @@ impl System {
 
     /// One byte of RDRAM for DMA (zero where no chip answers).
     #[inline]
-    fn dram_byte(&self, addr: u32) -> u8 {
-        if self.rdram.plain {
-            return self.rdram.mem.get(addr as usize).copied().unwrap_or(0);
-        }
-        if !self.rdram.present(addr) {
-            return 0;
-        }
-        self.rdram.slot(addr).map_or(0, |a| self.rdram.mem[a])
+    fn dram_byte(&mut self, addr: u32) -> u8 {
+        let slot = if self.rdram.plain {
+            ((addr as usize) < self.rdram.mem.len()).then_some(addr as usize)
+        } else if self.rdram.present(addr) {
+            self.rdram.slot(addr)
+        } else {
+            None
+        };
+        let Some(a) = slot else { return 0 };
+        self.rdp.guard(&mut self.rdram.mem, a as u32, a as u32 + 1);
+        self.rdram.mem[a]
     }
 
     #[inline]
     fn dram_set(&mut self, addr: u32, v: u8) {
         let slot = if self.rdram.plain { ((addr as usize) < self.rdram.mem.len()).then_some(addr as usize) } else { self.rdram.slot(addr) };
         if let Some(a) = slot {
+            self.rdp.guard(&mut self.rdram.mem, a as u32, a as u32 + 1);
             self.rdram.mem[a] = v;
         }
     }
@@ -633,6 +646,7 @@ impl System {
                 u64::from_be_bytes(self.sp.mem[a..a + 8].try_into().unwrap())
             } else {
                 let a = (a & 0xFF_FFF8) as usize;
+                self.rdp.guard(&mut self.rdram.mem, a as u32, a as u32 + 8);
                 self.rdram.mem.get(a..a + 8).map_or(0, |b| u64::from_be_bytes(b.try_into().unwrap()))
             };
             self.dp.current += 8;
@@ -640,6 +654,16 @@ impl System {
                 self.dp.status &= !(dpc::PIPE_BUSY | dpc::GCLK);
                 self.raise(intr::DP);
             }
+        }
+        self.rdp.flush(&mut self.rdram.mem);
+    }
+
+    /// Runs the RDP serially from now on (the reference), or on its worker thread.
+    pub fn set_rdp_threaded(&mut self, on: bool) {
+        if on {
+            self.rdp.threaded = true;
+        } else {
+            self.rdp.set_serial(&mut self.rdram.mem);
         }
     }
 
@@ -953,7 +977,18 @@ impl Bus for System {
     }
 
     #[inline]
-    fn ram(&self) -> Option<&[u8]> {
-        self.rdram.plain.then_some(&self.rdram.mem[..])
+    fn ram_bytes(&self, paddr: u32, n: usize) -> Option<&[u8]> {
+        let a = paddr as usize;
+        if !self.rdram.plain || a + n > self.rdram.mem.len() || !self.rdp.clear_at(paddr, paddr + n as u32) {
+            return None;
+        }
+        Some(&self.rdram.mem[a..a + n])
+    }
+}
+
+impl Drop for System {
+    /// The RDP worker writes RDRAM: it stops before RDRAM is freed.
+    fn drop(&mut self) {
+        self.rdp.stop();
     }
 }

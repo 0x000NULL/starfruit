@@ -1,7 +1,7 @@
 //! `starfruit`: the desktop player. Until M3 only the headless runner exists: it boots the
 //! cartridge, runs `--frames` fields and prints the frame hash, optionally dumping the picture.
 //!
-//! `--headless --frames N [--dump out.png] <rom>`. `--bench N <rom>` measures the core's speed
+//! `--headless --frames N [--dump out.png] [--serial] <rom>`. `--bench N <rom>` measures the core's speed
 //! in one line, as the siblings' benches do: `bench <title> fields=N fps=F speed=Sx worst=Wms
 //! worst60=Wms p50=Wms p90=Wms p99=Wms p999=Wms hash=H` (worst60 and the percentiles over fields
 //! 61..N; the VI picture is taken every field, as when playing). Exit status: 0 ok, 2 error.
@@ -28,6 +28,9 @@ struct Cli {
     /// Run N fields unpaced and print the speed line (scripts/bench-m8.sh).
     #[arg(long, value_name = "N")]
     bench: Option<u32>,
+    /// Run the RDP on the emulation thread instead of its worker (the frames are the same).
+    #[arg(long)]
+    serial: bool,
 }
 
 fn main() -> ExitCode {
@@ -51,7 +54,11 @@ fn main() -> ExitCode {
 fn headless(cli: &Cli) -> Result<()> {
     let rom = cli.rom.as_ref().ok_or_else(|| anyhow!("--headless needs a cartridge image"))?;
     let start = std::time::Instant::now();
-    let n64 = starfruit_test::run(rom, cli.frames)?;
+    let mut n64 = starfruit_core::N64::new(starfruit_test::open(rom)?, true);
+    n64.set_serial_rdp(cli.serial);
+    for _ in 0..cli.frames {
+        n64.run_frame();
+    }
     let secs = start.elapsed().as_secs_f64();
     let frame = n64.frame();
     println!("{} frames, {}x{}, hash {:016x}", n64.frames, frame.width, frame.height, starfruit_test::frame_hash(&frame));
@@ -76,6 +83,7 @@ fn bench(cli: &Cli) -> Result<()> {
     let rom = cli.rom.as_ref().ok_or_else(|| anyhow!("--bench needs a cartridge image"))?;
     let fields = cli.bench.unwrap_or(600);
     let mut n64 = starfruit_core::N64::new(starfruit_test::open(rom)?, true);
+    n64.set_serial_rdp(cli.serial);
     let (mut worst, mut worst60) = (0f64, 0f64);
     let mut steady = Vec::with_capacity(fields as usize);
     let t0 = std::time::Instant::now();

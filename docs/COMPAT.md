@@ -127,8 +127,15 @@ branch pending; any game's idle loop of that shape takes it and no address is li
 (SM64's libultra idle thread happens to be at 80246DD8h). It is exact: the loop's effects
 (PC, Random, Count, time) are accounted for without running it, up to just before anything that
 could raise an interrupt. The **fetch-page cache** reuses the last instruction page's
-translation while Status, the ASID and the TLB are unchanged. `STARFRUIT_INTERPRETER=reference`
-turns both off; CI runs every gate in both modes, and `tests/titles.rs` runs both in lockstep.
+translation while Status, the ASID and the TLB are unchanged. The **RDP worker thread**
+(`rdp/unit.rs`) rasterises while emulation goes on: the emulation thread frames the commands
+(so Sync Full interrupts land as before), copies the texels each load reads when it arrives, and
+marks the color/Z bytes each draw can write; any CPU, DMA, DP or VI access to a marked byte waits
+for the worker, so every access happens in the serial order. `STARFRUIT_INTERPRETER=reference`
+turns all three off (`STARFRUIT_RDP=serial` or `starfruit --serial` only the thread); CI runs
+every gate in both modes, and `tests/titles.rs` runs both in lockstep. Ocarina of Time reads its
+Z buffer from the CPU each frame (at 12C700h) and its Z clear writes the byte after the buffer,
+which it also uses, so there the CPU waits for the RDP and the worker overlaps less.
 
 ## Exit titles
 

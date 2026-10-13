@@ -31,8 +31,8 @@ pub struct N64 {
     pub sys: System,
     /// Fields run since boot.
     pub frames: u64,
-    /// The reference interpreter: no fetch-page cache and no idle fast path. Every gate holds in
-    /// both modes with the same hashes (`STARFRUIT_INTERPRETER=reference` at `new`).
+    /// The reference interpreter: no fetch-page cache, no idle fast path, the RDP serial. Every
+    /// gate holds in both modes with the same hashes (`STARFRUIT_INTERPRETER=reference` at `new`).
     reference: bool,
 }
 
@@ -44,6 +44,8 @@ impl N64 {
         boot::hle(&mut cpu, &mut sys);
         let reference = std::env::var("STARFRUIT_INTERPRETER").is_ok_and(|v| v == "reference");
         cpu.cached = !reference;
+        let serial_rdp = reference || std::env::var("STARFRUIT_RDP").is_ok_and(|v| v == "serial");
+        sys.set_rdp_threaded(!serial_rdp);
         N64 { cpu, rsp: Rsp::default(), sys, frames: 0, reference }
     }
 
@@ -56,6 +58,13 @@ impl N64 {
     pub fn set_reference(&mut self, on: bool) {
         self.reference = on;
         self.cpu.cached = !on;
+        self.sys.set_rdp_threaded(!on);
+    }
+
+    /// Runs the RDP on the emulation thread (true) or its worker thread, keeping the CPU's mode
+    /// (`starfruit --serial`).
+    pub fn set_serial_rdp(&mut self, on: bool) {
+        self.sys.set_rdp_threaded(!on);
     }
 
     /// Runs until the VI starts its next field (bounded by two frames' worth of cycles).
@@ -140,6 +149,8 @@ impl N64 {
         }
         let origin = r[vi_reg::ORIGIN] & 0xFF_FFFF;
         let bpp = if kind == 2 { 2 } else { 4 };
+        // The RDP worker may still be drawing into it.
+        self.sys.rdp.wait_range(origin, origin + h * stride * bpp + w * bpp);
         let mem = &self.sys.rdram.mem;
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {

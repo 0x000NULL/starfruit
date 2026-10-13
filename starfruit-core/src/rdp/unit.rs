@@ -1,0 +1,408 @@
+//! Where the RDP runs: on the emulation thread as its commands arrive (serial), or on a worker
+//! thread with the same frames bit for bit (threaded, the default outside the reference
+//! interpreter).
+//!
+//! Threaded, the emulation thread still frames every command, so Sync Full raises the DP
+//! interrupt exactly when it would serially, and keeps a mirror of the few registers that say
+//! which RDRAM a command touches: the color, depth and texture images, the scissor and the modes.
+//! Commands go to the worker in order, a batch per `System::dp_run`. RDRAM is then shared under
+//! two rules:
+//!
+//! - What the RDP reads besides its own images is texels, in the three load commands. The
+//!   emulation thread copies the bytes a load reads when the load arrives (`Snap`), which is
+//!   when the serial RDP would have read them, and the worker loads from the copy.
+//! - What the RDP writes is the color and depth images. Each draw marks the byte ranges it can
+//!   reach (the scissor bounds every draw; a page bitmap filters first, as games keep data in
+//!   the page after a buffer); any CPU load or store, DMA, DP command fetch or VI read inside one
+//!   waits for the worker to finish first (`guard`, `wait_range`), and an instruction fetch from
+//!   one takes the slow path. Snapshots guard their bytes too, so a
+//!   texture rendered by an earlier draw is read after it is drawn.
+//!
+//! So every access lands in the same order as in the serial run. The worker writes RDRAM through
+//! a raw pointer to `Rdram::mem`, which is allocated once and never resized; the emulation thread
+//! never touches a marked page while the worker may be writing it.
+
+use super::{Image, Modes, Rdp, Scissor, cmd_len, image, rd8};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
+/// The bytes a load command reads, copied from RDRAM when it arrived.
+pub struct Snap {
+    lo: u32,
+    bytes: Vec<u8>,
+}
+
+impl Snap {
+    /// The byte at `a` (computed as the load computes it) as `rd8` read it from RDRAM.
+    #[inline]
+    pub(crate) fn rd8(&self, a: u32) -> u8 {
+        let i = a.wrapping_sub(self.lo) as usize;
+        debug_assert!(i < self.bytes.len(), "RDP load snapshot misses {a:#x} (from {:#x}, {} bytes)", self.lo, self.bytes.len());
+        self.bytes.get(i).copied().unwrap_or(0)
+    }
+}
+
+enum Item {
+    Word(u64),
+    Load(u64, Snap),
+}
+
+/// RDRAM for the worker: the base and length of `Rdram::mem`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Ram(*mut u8, usize);
+// SAFETY: the pointer is only dereferenced by the worker, under the page rules in the module doc.
+unsafe impl Send for Ram {}
+
+/// Batches the worker has finished, and whether it panicked.
+struct Done {
+    batches: u64,
+    panicked: bool,
+}
+
+struct Worker {
+    tx: Option<Sender<Vec<Item>>>,
+    done: Arc<(Mutex<Done>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+    ram: Ram,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+const PAGE: u32 = 12;
+
+pub struct RdpUnit {
+    rdp: Arc<Mutex<Rdp>>,
+    /// Use a worker thread (spawned at the first batch).
+    pub threaded: bool,
+    worker: Option<Worker>,
+    /// Batches sent to the worker.
+    sent: u64,
+    batch: Vec<Item>,
+    // The emulation thread's view of the command stream.
+    first: u64,
+    remaining: usize,
+    color: Image,
+    z_addr: u32,
+    tex_img: Image,
+    scissor: Scissor,
+    modes: Modes,
+    /// Per RDRAM page: a draw sent or batched since the worker was last known idle may write it.
+    marks: Vec<bool>,
+    marked: Vec<u32>,
+    /// The byte ranges behind the marks.
+    ranges: Vec<(u32, u32)>,
+}
+
+impl RdpUnit {
+    pub fn new(rdram_size: usize) -> RdpUnit {
+        RdpUnit {
+            rdp: Arc::new(Mutex::new(Rdp::new(rdram_size))),
+            threaded: false,
+            worker: None,
+            sent: 0,
+            batch: Vec::new(),
+            first: 0,
+            remaining: 0,
+            color: Image::default(),
+            z_addr: 0,
+            tex_img: Image::default(),
+            scissor: Scissor::default(),
+            modes: Modes::default(),
+            marks: vec![false; rdram_size >> PAGE],
+            marked: Vec::new(),
+            ranges: Vec::new(),
+        }
+    }
+
+    /// The RDP's state, once it has finished everything sent to it.
+    pub fn state(&self) -> std::sync::MutexGuard<'_, Rdp> {
+        self.wait_idle();
+        self.rdp.lock().unwrap()
+    }
+
+    /// Runs serially from now on (finishing what the worker has first).
+    pub fn set_serial(&mut self, mem: &mut [u8]) {
+        self.drain(mem);
+        self.worker = None;
+        self.threaded = false;
+    }
+
+    /// Stops the worker after it finishes what it was sent (dropping a System; no checks, it may
+    /// be unwinding).
+    pub(crate) fn stop(&mut self) {
+        self.worker = None;
+    }
+
+    /// Takes one command word; true when a Sync Full completed (the DP interrupt).
+    pub fn push(&mut self, w: u64, mem: &mut [u8]) -> bool {
+        if !self.threaded {
+            let rdp = Arc::get_mut(&mut self.rdp).expect("serial RDP is not shared").get_mut().unwrap();
+            return rdp.push(w, mem, None);
+        }
+        if self.remaining == 0 {
+            self.first = w;
+            self.remaining = cmd_len((w >> 56) as u8 & 0x3F);
+        }
+        self.remaining -= 1;
+        if self.remaining > 0 {
+            self.batch.push(Item::Word(w));
+            return false;
+        }
+        let first = self.first;
+        let id = (first >> 56) as u8 & 0x3F;
+        match id {
+            0x30 | 0x33 | 0x34 => {
+                let snap = self.snapshot(id, first, mem);
+                self.batch.push(Item::Load(w, snap));
+                return false;
+            }
+            0x08..=0x0F | 0x24 | 0x25 | 0x36 => self.mark_draw(id, first),
+            0x2D => {
+                let f = |n: u32| ((first >> n) & 0xFFF) as i32;
+                self.scissor = Scissor { xh: f(44), yh: f(32), xl: f(12), yl: f(0), ..Scissor::default() };
+            }
+            0x2F => self.modes = Modes::decode(first),
+            0x3D => self.tex_img = image(first),
+            0x3E => self.z_addr = (first & 0xFF_FFFF) as u32,
+            0x3F => self.color = image(first),
+            _ => {}
+        }
+        self.batch.push(Item::Word(w));
+        id == 0x29
+    }
+
+    /// Sends the words batched since the last call to the worker.
+    pub fn flush(&mut self, mem: &mut [u8]) {
+        if self.batch.is_empty() {
+            return;
+        }
+        let ram = Ram(mem.as_mut_ptr(), mem.len());
+        if self.worker.as_ref().is_some_and(|w| w.ram != ram) {
+            self.wait_idle();
+            self.worker = None;
+        }
+        let worker = self.worker.get_or_insert_with(|| spawn(self.rdp.clone(), ram));
+        let batch = std::mem::take(&mut self.batch);
+        worker.tx.as_ref().unwrap().send(batch).expect("RDP worker gone");
+        self.sent += 1;
+    }
+
+    /// Before the emulation thread touches RDRAM [lo, hi): waits for the worker if a draw it has
+    /// not finished may write there.
+    #[inline]
+    pub fn guard(&mut self, mem: &mut [u8], lo: u32, hi: u32) {
+        if !self.marked.is_empty() && self.hits(lo, hi) {
+            self.drain(mem);
+        }
+    }
+
+    /// Whether RDRAM [lo, hi) is safe to read now without waiting (instruction fetch).
+    #[inline]
+    pub fn clear_at(&self, lo: u32, hi: u32) -> bool {
+        self.marked.is_empty() || !self.hits(lo, hi) || self.idle()
+    }
+
+    /// `guard` for a reader that cannot change the marks (the VI picture): waits, keeps them.
+    pub fn wait_range(&self, lo: u32, hi: u32) {
+        if !self.marked.is_empty() && self.hits(lo, hi) {
+            self.wait_idle();
+        }
+    }
+
+    #[inline]
+    fn hits(&self, lo: u32, hi: u32) -> bool {
+        let last = (self.marks.len() as u32).saturating_sub(1);
+        if hi <= lo {
+            return false;
+        }
+        ((lo >> PAGE).min(last)..=((hi - 1) >> PAGE).min(last)).any(|p| self.marks[p as usize])
+            && self.ranges.iter().any(|&(a, b)| lo < b && a < hi)
+    }
+
+    /// Sends what is batched, waits for the worker to finish it, and clears the marks.
+    fn drain(&mut self, mem: &mut [u8]) {
+        self.flush(mem);
+        self.wait_idle();
+        for p in self.marked.drain(..) {
+            self.marks[p as usize] = false;
+        }
+        self.ranges.clear();
+    }
+
+    fn idle(&self) -> bool {
+        self.batch.is_empty() && self.worker.as_ref().is_none_or(|w| w.done.0.lock().unwrap().batches == self.sent)
+    }
+
+    fn wait_idle(&self) {
+        let Some(w) = &self.worker else { return };
+        assert!(self.batch.is_empty() || !self.threaded, "RDP batch not sent before waiting");
+        let (lock, cv) = &*w.done;
+        let mut d = lock.lock().unwrap();
+        while d.batches < self.sent && !d.panicked {
+            d = cv.wait(d).unwrap();
+        }
+        assert!(!d.panicked, "the RDP worker panicked");
+    }
+
+    /// Marks what a draw can write: the color image up to the last pixel it can reach, and the
+    /// depth image likewise when the modes compare or update Z. Every write is one pixel. Rows
+    /// stop at the draw's own bottom and the scissor's (exclusive, as the walkers clip them);
+    /// columns at the scissor's right edge, or a rectangle's own (inclusive), and run on into
+    /// the next row when that is wider than the image.
+    fn mark_draw(&mut self, id: u8, w: u64) {
+        let sc = self.scissor;
+        let (row, col) = if id >= 0x24 {
+            let f = |n: u32| ((w >> n) & 0xFFF) as i32;
+            ((f(32) >> 2).min((sc.yl - 1) >> 2), (f(44) >> 2).min(sc.xl >> 2))
+        } else {
+            let yl = (((w >> 32) & 0x3FFF) as i32) << 18 >> 18;
+            ((yl.min(sc.yl) - 1) >> 2, (sc.xl - 1) >> 2)
+        };
+        if row < 0 || col < 0 {
+            return;
+        }
+        let pixels = row as u32 * self.color.width + col as u32 + 1;
+        let color = self.color.addr;
+        self.mark(color, color + ((pixels << self.color.size) >> 1) + 1);
+        if self.modes.z_compare || self.modes.z_update {
+            self.mark(self.z_addr, self.z_addr + pixels * 2);
+        }
+    }
+
+    /// Adds [lo, hi) to the marks: one range per image base, grown as draws reach further.
+    fn mark(&mut self, lo: u32, hi: u32) {
+        let from = match self.ranges.iter_mut().find(|r| r.0 == lo) {
+            Some(r) if r.1 >= hi => return,
+            Some(r) => std::mem::replace(&mut r.1, hi),
+            None => {
+                self.ranges.push((lo, hi));
+                lo
+            }
+        };
+        let last = (self.marks.len() as u32).saturating_sub(1);
+        for p in (from >> PAGE).min(last)..=((hi - 1) >> PAGE).min(last) {
+            if !self.marks[p as usize] {
+                self.marks[p as usize] = true;
+                self.marked.push(p);
+            }
+        }
+    }
+
+    /// The bytes load command `w` (Load TLUT 30h, Load Block 33h, Load Tile 34h) reads, as
+    /// `Rdp::load_*` computes their addresses, after any draw that may write them.
+    fn snapshot(&mut self, id: u8, w: u64, mem: &mut [u8]) -> Snap {
+        let f = |n: u32| ((w >> n) & 0xFFF) as i32;
+        let (sl, tl, sh, th) = (f(44), f(32), f(12), f(0));
+        let img = self.tex_img;
+        let bits = 4u32 << img.size;
+        let range = match id {
+            0x34 => {
+                let (s0, t0, s1, t1) = (sl >> 2, tl >> 2, sh >> 2, th >> 2);
+                (s1 >= s0 && t1 >= t0).then(|| {
+                    let at = |t: i32, s: i32| img.addr.wrapping_add(((t as u32).wrapping_mul(img.width).wrapping_add(s as u32)).wrapping_mul(bits) / 8);
+                    // Up to four bytes past the last texel's start (32-bit texels, YUV pairs).
+                    (at(t0, s0), at(t1, s1).wrapping_add(4 + bits / 8))
+                })
+            }
+            0x33 => {
+                let count = (sh - sl + 1) as u32;
+                (sh >= sl && count <= 2048).then(|| {
+                    let src = img.addr.wrapping_add(((tl as u32).wrapping_mul(img.width).wrapping_add(sl as u32)).wrapping_mul(bits) / 8);
+                    let n = if img.size == 3 { count * 4 } else { (count * bits).div_ceil(64) * 8 };
+                    (src, src.wrapping_add(n))
+                })
+            }
+            _ => {
+                let (s0, t0, s1, t1) = (sl >> 2, tl >> 2, sh >> 2, th >> 2);
+                (s1 >= s0 && t1 >= t0).then(|| {
+                    let at = |t: i32, s: i32| img.addr.wrapping_add(((t as u32).wrapping_mul(img.width).wrapping_add(s as u32)) << 1);
+                    (at(t0, s0), at(t1, s1).wrapping_add(2))
+                })
+            }
+        };
+        let Some((lo, hi)) = range else { return Snap { lo: 0, bytes: Vec::new() } };
+        let n = hi.wrapping_sub(lo);
+        // RDRAM is at most 8 MB; a larger span wrapped (rd8 masks to 24 bits): guard everything.
+        if n > 0x0100_0000 || lo & 0xFF_FFFF > hi & 0xFF_FFFF || hi > 0x0100_0000 {
+            self.drain(mem);
+        } else {
+            self.guard(mem, lo, hi);
+        }
+        Snap { lo, bytes: (0..n.min(0x0100_0000)).map(|i| rd8(mem, lo.wrapping_add(i))).collect() }
+    }
+}
+
+fn spawn(rdp: Arc<Mutex<Rdp>>, ram: Ram) -> Worker {
+    let (tx, rx): (Sender<Vec<Item>>, Receiver<Vec<Item>>) = channel();
+    let done = Arc::new((Mutex::new(Done { batches: 0, panicked: false }), Condvar::new()));
+    let d = done.clone();
+    let handle = std::thread::Builder::new()
+        .name("starfruit-rdp".into())
+        .spawn(move || {
+            let ram = ram;
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                while let Ok(batch) = rx.recv() {
+                    {
+                        let mut rdp = rdp.lock().unwrap();
+                        // SAFETY: Rdram::mem outlives the worker (the System drops the unit, and
+                        // with it the worker, before RDRAM) and is never resized; the emulation
+                        // thread keeps off the pages this batch may write (module doc).
+                        let mem = unsafe { std::slice::from_raw_parts_mut(ram.0, ram.1) };
+                        for item in batch {
+                            match item {
+                                Item::Word(w) => rdp.push(w, mem, None),
+                                Item::Load(w, snap) => rdp.push(w, mem, Some(&snap)),
+                            };
+                        }
+                    }
+                    let (lock, cv) = &*d;
+                    lock.lock().unwrap().batches += 1;
+                    cv.notify_all();
+                }
+            }));
+            if run.is_err() {
+                let (lock, cv) = &*d;
+                if let Ok(mut g) = lock.lock() {
+                    g.panicked = true;
+                }
+                cv.notify_all();
+            }
+        })
+        .expect("spawning the RDP worker");
+    Worker { tx: Some(tx), done, handle: Some(handle), ram }
+}
+
+impl Clone for RdpUnit {
+    /// A serial copy of the RDP as it stands once the worker is done.
+    fn clone(&self) -> RdpUnit {
+        let rdp = self.state().clone();
+        let mut u = RdpUnit::new(self.marks.len() << PAGE);
+        u.rdp = Arc::new(Mutex::new(rdp));
+        u
+    }
+}
+
+#[cfg(feature = "savestate")]
+impl serde::Serialize for RdpUnit {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.state().serialize(s)
+    }
+}
+
+#[cfg(feature = "savestate")]
+impl<'de> serde::Deserialize<'de> for RdpUnit {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<RdpUnit, D::Error> {
+        let rdp = Rdp::deserialize(d)?;
+        let mut u = RdpUnit::new(rdp.hidden.len() * 2);
+        u.rdp = Arc::new(Mutex::new(rdp));
+        Ok(u)
+    }
+}
