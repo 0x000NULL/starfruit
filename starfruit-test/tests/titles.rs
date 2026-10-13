@@ -41,3 +41,40 @@ fn titles() {
     });
     assert!(problems.is_empty(), "titles:\n{}", problems.join("\n"));
 }
+
+/// The fast paths (fetch-page cache, idle fast path) against the reference interpreter, in
+/// lockstep on the exit titles: the same frame every 60 fields and the same CPU and RSP state at
+/// the end.
+#[test]
+fn fast_matches_reference() {
+    let Some(dir) = roms_dir() else { return };
+    let titles = ["Super Mario 64 (USA).z64", "Legend of Zelda, The - Ocarina of Time (USA) (Rev 2).z64"];
+    let problems: Vec<String> = std::thread::scope(|s| {
+        let handles: Vec<_> = titles
+            .iter()
+            .map(|file| {
+                let path = dir.join(file);
+                s.spawn(move || {
+                    let mut fast = starfruit_core::N64::new(open(&path).unwrap(), true);
+                    let mut reference = starfruit_core::N64::new(open(&path).unwrap(), true);
+                    fast.set_reference(false);
+                    reference.set_reference(true);
+                    for field in 1..=1200 {
+                        fast.run_frame();
+                        reference.run_frame();
+                        if field % 60 == 0 && frame_hash(&fast.frame()) != frame_hash(&reference.frame()) {
+                            return Some(format!("{file}: frames differ at field {field}"));
+                        }
+                    }
+                    let state = |n: &starfruit_core::N64| {
+                        (n.cpu.retired, n.cpu.pc, n.cpu.cop0.count, n.cpu.cop0.random, n.sys.cycles, n.rsp.retired)
+                    };
+                    (state(&fast) != state(&reference))
+                        .then(|| format!("{file}: state {:?} against reference {:?}", state(&fast), state(&reference)))
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().unwrap()).collect()
+    });
+    assert!(problems.is_empty(), "fast paths:\n{}", problems.join("\n"));
+}

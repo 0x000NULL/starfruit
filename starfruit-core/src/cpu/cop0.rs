@@ -283,6 +283,27 @@ impl Cop0 {
         self.random = if self.random == self.wired { 31 } else { self.random.wrapping_sub(1) & 63 };
     }
 
+    /// `n` calls of `step_random` at once.
+    pub fn advance_random(&mut self, mut n: u64) {
+        let w = self.wired;
+        // Steps until Random lands on Wired; the step after that reloads 31.
+        let to_wired = self.random.wrapping_sub(w) & 63;
+        if n <= to_wired {
+            self.random = self.random.wrapping_sub(n) & 63;
+            return;
+        }
+        n -= to_wired + 1;
+        // From 31 the cycle is 31 down to Wired, then the reload.
+        n %= (31u64.wrapping_sub(w) & 63) + 1;
+        self.random = 31u64.wrapping_sub(n) & 63;
+    }
+
+    /// The most PClocks `tick` can be given without IP7 rising (Count reaching Compare).
+    pub fn pclocks_before_compare(&self) -> u64 {
+        let increments = self.compare.wrapping_sub(self.count).wrapping_sub(1) as u64;
+        2 * increments + 1 - self.count_half as u64
+    }
+
     /// MFC0 / DMFC0.
     pub fn read(&self, r: usize) -> u64 {
         use reg::*;
@@ -419,6 +440,42 @@ impl Cop0 {
         } else {
             self.status &= !SR_EXL;
             self.epc
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advance_random_matches_stepping() {
+        for wired in 0..64 {
+            for random in 0..64 {
+                for n in [0, 1, 2, 3, 31, 32, 33, 63, 64, 65, 100, 1000, 12345] {
+                    let mut a = Cop0 { wired, random, ..Cop0::default() };
+                    let mut b = a.clone();
+                    for _ in 0..n {
+                        a.step_random();
+                    }
+                    b.advance_random(n);
+                    assert_eq!(a.random, b.random, "wired {wired} random {random} n {n}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pclocks_before_compare_is_exact() {
+        for (count, compare, half) in [(0, 1, false), (0, 1, true), (5, 9, false), (5, 9, true), (7, 8, true), (u32::MAX, 3, true)] {
+            let c = Cop0 { count, compare, count_half: half, ..Cop0::default() };
+            let k = c.pclocks_before_compare();
+            let mut a = c.clone();
+            a.tick(k as u32);
+            assert_eq!(a.cause & CAUSE_IP7, 0, "{count} {compare} {half}");
+            let mut b = c.clone();
+            b.tick(k as u32 + 1);
+            assert_ne!(b.cause & CAUSE_IP7, 0, "{count} {compare} {half}");
         }
     }
 }

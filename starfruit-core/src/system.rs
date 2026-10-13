@@ -266,6 +266,11 @@ impl System {
         self.vi.line_frac = (fp & 0xFFFF) as u32;
     }
 
+    /// The cycle at which `tick` next runs the timed events (VI lines, DMA completions).
+    pub fn next_event(&self) -> u64 {
+        self.next_event
+    }
+
     fn reschedule(&mut self) {
         let mut next = self.vi.next_line;
         for t in [self.pi.busy_until, self.si.busy_until, self.sp.busy_until] {

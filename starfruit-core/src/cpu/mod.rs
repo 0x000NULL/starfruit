@@ -140,6 +140,22 @@ pub struct Cpu {
     stall: u32,
     #[cfg_attr(feature = "savestate", serde(skip))]
     fetch_page: FetchPage,
+    /// False for the reference interpreter: no fetch-page cache (`N64::reference`).
+    #[cfg_attr(feature = "savestate", serde(skip, default = "yes"))]
+    pub cached: bool,
+    /// The address of the last `beq x,x,-1` executed: a candidate idle loop (`N64::idle`).
+    #[cfg_attr(feature = "savestate", serde(skip, default = "never"))]
+    pub idle_hint: u64,
+}
+
+#[cfg(feature = "savestate")]
+fn yes() -> bool {
+    true
+}
+
+#[cfg(feature = "savestate")]
+fn never() -> u64 {
+    u64::MAX
 }
 
 /// The instruction now executing, for exceptions raised by it.
@@ -170,6 +186,8 @@ impl Default for Cpu {
             cur: Cur::default(),
             stall: 0,
             fetch_page: FetchPage::default(),
+            cached: true,
+            idle_hint: u64::MAX,
         }
     }
 }
@@ -285,6 +303,44 @@ impl Cpu {
         bus.tick(n);
     }
 
+    /// Whether `pc` starts an idle loop: `beq x,x,-1` with a NOP in its delay slot, both words
+    /// in plain RDRAM on the page the last fetch translated (the branch just ran from there).
+    pub fn idle_loop_at<B: Bus>(&self, bus: &B, pc: u64) -> bool {
+        let f = self.fetch_page;
+        if !(self.cached
+            && pc >> 12 == f.vpage
+            && (pc + 4) >> 12 == f.vpage
+            && self.cop0.status == f.status
+            && self.cop0.asid() == f.asid
+            && self.tlb.generation == f.tlb
+            && !self.cop0.reverse_endian())
+        {
+            return false;
+        }
+        let p = (f.ppage | (pc as u32 & 0xFFF)) as usize;
+        let Some(w) = bus.ram().and_then(|m| m.get(p..p + 8)) else { return false };
+        let op = u32::from_be_bytes(w[..4].try_into().unwrap());
+        let slot = u32::from_be_bytes(w[4..].try_into().unwrap());
+        p + 8 <= 0x03F0_0000 && op & 0xFC00_FFFF == 0x1000_FFFF && (op >> 21) & 31 == (op >> 16) & 31 && slot == 0
+    }
+
+    /// Accounts for `n` instructions of the idle loop at `pc` (with no branch pending), exactly
+    /// as `step` would have run them: one PClock each, no interrupt taken (the caller checked).
+    pub fn skip_idle(&mut self, n: u64) {
+        let p = self.pc;
+        self.cop0.advance_random(n);
+        self.cop0.tick(n as u32);
+        self.retired += n;
+        if n & 1 == 0 {
+            self.cur = Cur { pc: p.wrapping_add(4), delay: true };
+        } else {
+            self.cur = Cur { pc: p, delay: false };
+            self.pc = p.wrapping_add(4);
+            self.next_pc = p;
+            self.delay_slot = true;
+        }
+    }
+
     // ---- address translation -----------------------------------------------------------------
 
     /// Translates a virtual address (manual 5.2). In 32-bit addressing (KX/SX/UX clear for
@@ -349,7 +405,8 @@ impl Cpu {
             return Err(Exc::AdEL);
         }
         let f = self.fetch_page;
-        let paddr = if pc >> 12 == f.vpage
+        let paddr = if self.cached
+            && pc >> 12 == f.vpage
             && self.cop0.status == f.status
             && self.cop0.asid() == f.asid
             && self.tlb.generation == f.tlb
@@ -437,7 +494,12 @@ impl Cpu {
                 let target = (self.pc & !0x0FFF_FFFF) | ((op as u64 & 0x03FF_FFFF) << 2);
                 self.branch(true, target);
             }
-            0x04 => self.branch(s == t, btarget),
+            0x04 => {
+                if rs == rt && imm == 0xFFFF {
+                    self.idle_hint = self.cur.pc;
+                }
+                self.branch(s == t, btarget)
+            }
             0x05 => self.branch(s != t, btarget),
             0x06 => self.branch((s as i64) <= 0, btarget),
             0x07 => self.branch((s as i64) > 0, btarget),

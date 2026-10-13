@@ -13,9 +13,9 @@ pub mod rsp;
 pub mod system;
 
 use cart::Cart;
-use cpu::Cpu;
+use cpu::{Bus, Cpu};
 use rsp::Rsp;
-use system::{System, vi_reg};
+use system::{SP_HALTED, System, vi_reg};
 
 /// A picture: RGBA8, `width` x `height`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +31,9 @@ pub struct N64 {
     pub sys: System,
     /// Fields run since boot.
     pub frames: u64,
+    /// The reference interpreter: no fetch-page cache and no idle fast path. Every gate holds in
+    /// both modes with the same hashes (`STARFRUIT_INTERPRETER=reference` at `new`).
+    reference: bool,
 }
 
 impl N64 {
@@ -39,7 +42,20 @@ impl N64 {
         let mut sys = System::new(cart, expansion_pak);
         let mut cpu = Cpu::default();
         boot::hle(&mut cpu, &mut sys);
-        N64 { cpu, rsp: Rsp::default(), sys, frames: 0 }
+        let reference = std::env::var("STARFRUIT_INTERPRETER").is_ok_and(|v| v == "reference");
+        cpu.cached = !reference;
+        N64 { cpu, rsp: Rsp::default(), sys, frames: 0, reference }
+    }
+
+    /// Whether this is the reference interpreter.
+    pub fn reference(&self) -> bool {
+        self.reference
+    }
+
+    /// Switches between the reference interpreter and the fast paths (before running).
+    pub fn set_reference(&mut self, on: bool) {
+        self.reference = on;
+        self.cpu.cached = !on;
     }
 
     /// Runs until the VI starts its next field (bounded by two frames' worth of cycles).
@@ -47,9 +63,59 @@ impl N64 {
         let limit = self.sys.cycles + 2 * system::CYCLES_PER_FRAME_PAL;
         self.sys.frame_done = false;
         while !self.sys.frame_done && self.sys.cycles < limit {
+            if self.cpu.pc == self.cpu.idle_hint && !self.reference && self.idle(limit) {
+                continue;
+            }
             self.step();
         }
         self.frames += 1;
+    }
+
+    /// The idle fast path. At the start of an idle loop (`Cpu::idle_loop_at`) nothing changes
+    /// but the PC, Random, Count and time until an interrupt is taken, and only a timed event,
+    /// Count reaching Compare or the RSP can raise one. So the loop's instructions are accounted
+    /// for without fetching or executing them, up to just before the next event or Compare:
+    /// all at once while the RSP is halted, else one CPU instruction at a time with the RSP run
+    /// after each as `step` does, stopping as soon as the RSP changes the interrupt line, the
+    /// next event or its own halt. Returns false when it ran nothing.
+    fn idle(&mut self, limit: u64) -> bool {
+        let pc = self.cpu.pc;
+        if self.cpu.delay_slot || self.cpu.next_pc != pc.wrapping_add(4) || !self.cpu.idle_loop_at(&self.sys, pc) {
+            return false;
+        }
+        self.cpu.cop0.set_ip2(self.sys.irq());
+        if self.cpu.cop0.interrupt_pending() {
+            return false;
+        }
+        let now = self.sys.cycles;
+        let mut n = (self.sys.next_event().saturating_sub(now + 1))
+            .min(limit - now)
+            .min(self.cpu.cop0.pclocks_before_compare())
+            .min(u32::MAX as u64);
+        if self.sys.sp.status & SP_HALTED != 0 {
+            n &= !1;
+            if n == 0 {
+                return false;
+            }
+            self.sys.cycles += n;
+        } else {
+            let (irq, event) = (self.sys.irq(), self.sys.next_event());
+            let mut i = 0;
+            while i < n {
+                i += 1;
+                self.sys.cycles += 1;
+                self.rsp.run(&mut self.sys, 1);
+                if self.sys.irq() != irq || self.sys.next_event() != event || self.sys.sp.status & SP_HALTED != 0 {
+                    break;
+                }
+            }
+            n = i;
+            if n == 0 {
+                return false;
+            }
+        }
+        self.cpu.skip_idle(n);
+        true
     }
 
     /// One CPU instruction, then the RSP for the time it took.
