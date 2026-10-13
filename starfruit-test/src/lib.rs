@@ -152,11 +152,14 @@ pub fn run(path: &Path, frames: u32) -> Result<starfruit_core::N64> {
     Ok(n64)
 }
 
-/// The fields a long-run gate runs: `full` in an optimised build without debug assertions (CI's
-/// release passes, both interpreters), [`SHORT_RUN`] under debug assertions (CI's debug pass,
-/// which keeps the overflow checks on every gate at a length the shared runners can afford).
+/// The fields a long-run gate runs: `full` in an optimised build without debug assertions under
+/// the fast interpreter (CI's release pass); [`SHORT_RUN`] under debug assertions (CI's debug
+/// pass, which keeps the overflow checks on every gate) and under the reference interpreter (CI's
+/// second release pass: titles.rs runs both interpreters in lockstep, which is the proof they
+/// agree; 2026-10-13). The shared runners spend their time once.
 pub fn long_run(full: u32) -> u32 {
-    if cfg!(debug_assertions) { full.min(SHORT_RUN) } else { full }
+    let reference = std::env::var("STARFRUIT_INTERPRETER").is_ok_and(|v| v == "reference");
+    if cfg!(debug_assertions) || reference { full.min(SHORT_RUN) } else { full }
 }
 
 /// A long-run gate's length under debug assertions.

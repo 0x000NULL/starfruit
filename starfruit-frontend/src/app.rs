@@ -66,6 +66,16 @@ pub fn game_title(rom: &Path) -> String {
     }
 }
 
+/// For a cartridge the save table does not know: the save file it wrote before, beside `save`
+/// with the chip's extension (`.eep`, `.sra`, `.fla`), and the chip the file is.
+fn find_probed_save(save: &Path) -> Option<(PathBuf, crate::glue::SaveType)> {
+    ["eep", "sra", "fla"].into_iter().find_map(|ext| {
+        let p = save.with_extension(ext);
+        let len = std::fs::metadata(&p).ok()?.len() as usize;
+        crate::glue::SaveType::from_file(ext, len).map(|t| (p, t))
+    })
+}
+
 /// The cartridge save as the frame queue last reported it: the main thread's copy for the save
 /// file (`SaveManager`), fed by the fields that wrote the chip (`Field::save`).
 #[derive(Debug, Default)]
@@ -135,9 +145,16 @@ impl Session {
             t => t,
         };
         println!("cartridge: {game} [{}]", console.code());
-        // the file is named for the chip: .eep, .sra or .fla
-        let save = match console.n64.sys.save_type.extension() {
-            "" => save,
+        // the file is named for the chip: .eep, .sra or .fla; a cartridge the table does not know
+        // takes the chip from the file it saved before, and until then from the probe (`savedb`)
+        let save = match console.save_ext() {
+            "" => match find_probed_save(&save) {
+                Some((path, t)) => {
+                    console.n64.set_save_type(t);
+                    path
+                }
+                None => save,
+            },
             ext => save.with_extension(ext),
         };
         if let Some(dir) = save.parent()
@@ -230,6 +247,11 @@ impl Session {
             a.push(&field.audio);
         }
         if let Some(save) = field.save.take() {
+            // the probe found the chip: the file takes its extension
+            let path = self.saves.path();
+            if !field.save_ext.is_empty() && path.extension().is_none_or(|e| e != field.save_ext) {
+                self.saves = SaveManager::new(path.with_extension(field.save_ext));
+            }
             self.mirror.data = Some(save);
             self.mirror.dirty = true;
         }
@@ -458,7 +480,7 @@ impl Session {
 /// The console's current picture as a field (a new session, a state just loaded).
 fn shown_field(c: &Console) -> Field {
     let (f, w, h) = c.frame();
-    Field { frame: f.to_vec(), w, h, audio: Vec::new(), frames: c.frame_count(), save: None }
+    Field { frame: f.to_vec(), w, h, audio: Vec::new(), frames: c.frame_count(), save: None, save_ext: c.save_ext() }
 }
 
 /// Run-time options: the command line plus what the settings file resolved to.
@@ -1359,6 +1381,24 @@ mod tests {
     fn session(rom: &Path, depth: usize) -> Session {
         let save = rom.with_file_name("saves").join("game.eep");
         Session::new(rom, save, AudioMode::Off, None, 10, depth).unwrap()
+    }
+
+    /// A cartridge the save table does not know keeps the chip its file says it is: a 2 KiB
+    /// `.eep` from an earlier session is a 16 Kbit EEPROM before the game runs (`savedb`).
+    #[test]
+    fn a_probed_save_keeps_its_chip() {
+        let dir = temp_dir("probed");
+        let rom = hello_in(&dir, "Hello Probe.z64");
+        let mut s = session(&rom, 0);
+        assert_eq!(s.runner.with(|c| c.n64.sys.save_type), crate::glue::SaveType::Unknown);
+        drop(s);
+        std::fs::create_dir_all(dir.join("saves")).unwrap();
+        std::fs::write(dir.join("saves").join("game.eep"), vec![0x5A; 2048]).unwrap();
+        let mut s = session(&rom, 0);
+        assert_eq!(s.saves.path(), dir.join("saves").join("game.eep"));
+        assert_eq!(s.runner.with(|c| (c.n64.sys.save_type, c.n64.sys.save[100])), (crate::glue::SaveType::Eeprom16k, 0x5A));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn rom_in(tag: &str) -> (PathBuf, PathBuf) {

@@ -17,7 +17,7 @@ use crate::saves::SaveRam;
 use crate::slots::{SlotFormat, Snapshot};
 use anyhow::{Context, Result};
 use starfruit_core::N64;
-use starfruit_core::savedb::SaveType;
+pub use starfruit_core::savedb::SaveType;
 use std::path::{Path, PathBuf};
 
 /// The fixed picture of the frontend (slots, library art, thumbnails): 4:3.
@@ -226,6 +226,12 @@ impl Console {
         self.n64.sys.cart.header.game_code()
     }
 
+    /// The save file's extension for the chip as it stands (empty while the probe has not found
+    /// one).
+    pub fn save_ext(&self) -> &'static str {
+        self.n64.sys.save_type.extension()
+    }
+
     /// The save changed since the last call.
     pub fn save_dirty(&mut self) -> bool {
         self.n64.take_save_dirty()
@@ -326,6 +332,7 @@ pub fn scan_slots(rom: &Path) -> crate::slots::SlotSet {
 pub fn save_kind(t: SaveType) -> String {
     match t {
         SaveType::None => "none",
+        SaveType::Unknown => "unknown",
         SaveType::Eeprom4k => "eeprom4k",
         SaveType::Eeprom16k => "eeprom16k",
         SaveType::Sram32k => "sram32k",
@@ -341,6 +348,7 @@ pub fn save_name(save: &str) -> &'static str {
         "eeprom16k" => "16 Kbit EEPROM",
         "sram32k" => "256 Kbit SRAM",
         "flash1m" => "1 Mbit FlashRAM",
+        "unknown" => "found when played",
         _ => "no save",
     }
 }
@@ -506,7 +514,7 @@ pub mod tests {
         let got = scan_collect(std::slice::from_ref(&dir), &[], &N64Platform);
         assert_eq!(got.len(), 3, "{got:?}");
         let good = got.iter().find(|e| e.title == "Hello Test").expect("the hello ROM");
-        assert_eq!((good.subtitle.as_str(), good.save.as_str()), ("World", "none"));
+        assert_eq!((good.subtitle.as_str(), good.save.as_str()), ("World", "unknown"), "not in the table: the probe finds it");
         let mario = got.iter().find(|e| e.title == "Mario Test").expect("the EEPROM ROM");
         assert_eq!((mario.code.as_str(), mario.save.as_str()), ("NSME", "eeprom4k"));
         assert!(got.iter().find(|e| e.path.ends_with("Tiny.v64")).unwrap().unreadable.is_some());

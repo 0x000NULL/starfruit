@@ -253,6 +253,10 @@ pub struct System {
     pub save: Vec<u8>,
     #[cfg_attr(feature = "savestate", serde(skip))]
     pub save_dirty: bool,
+    /// The chip was fixed by the probe (`savedb`), not the table: a probed 4 Kbit EEPROM may still
+    /// become 16 Kbit.
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    pub save_probed: bool,
     /// The FlashRAM's command state (its array is `save`).
     pub flash: crate::flash::Flash,
     /// Warned once each about hardware not yet emulated.
@@ -286,13 +290,12 @@ impl System {
             save_type: SaveType::None,
             save: Vec::new(),
             save_dirty: false,
+            save_probed: false,
             flash: crate::flash::Flash::default(),
             warned: 0,
             stall: 0,
         };
-        s.save_type = savedb::lookup(s.cart.header.unique);
-        // A blank chip reads as erased (FFh); the frontend loads the game's saved bytes over it.
-        s.save = vec![0xFF; s.save_type.size()];
+        s.set_save_type(savedb::lookup(s.cart.header.unique));
         s.advance_line();
         s.reschedule();
         s
@@ -864,6 +867,7 @@ impl System {
     /// PI DMA: WR_LEN (`to_rdram`) copies cartridge space into RDRAM, RD_LEN the other way.
     fn pi_dma(&mut self, len_reg: u32, to_rdram: bool) {
         let len = (len_reg & 0xFF_FFFF) + 1;
+        self.probe_dom2(self.pi.cart_addr, false);
         let mut cart = self.pi.cart_addr;
         let mut dram = self.pi.dram_addr;
         for _ in 0..len {
@@ -882,6 +886,46 @@ impl System {
         // About 4 bytes per 19 cycles from ROM (approximate until M7).
         self.pi.busy_until = self.cycles + (len as u64 * 19 / 4).max(1);
         self.reschedule();
+    }
+
+    /// Sets the save chip, blank: erased (FFh). The frontend loads the game's saved bytes over it.
+    pub fn set_save_type(&mut self, t: SaveType) {
+        self.save_type = t;
+        self.save = vec![0xFF; t.size()];
+        self.flash = crate::flash::Flash::default();
+    }
+
+    /// The probe (`savedb`) on PI domain 2: `cir` is a write to the FlashRAM's command register,
+    /// otherwise an access at `addr`.
+    fn probe_dom2(&mut self, addr: u32, cir: bool) {
+        if self.save_type != SaveType::Unknown {
+            return;
+        }
+        let t = if cir {
+            SaveType::Flash1m
+        } else if (0x0800_0000..0x0800_8000).contains(&addr) {
+            SaveType::Sram32k
+        } else {
+            return;
+        };
+        self.set_save_type(t);
+        self.save_probed = true;
+    }
+
+    /// The probe on the joybus EEPROM: a read or write of `block`.
+    fn probe_eeprom(&mut self, block: usize) {
+        match self.save_type {
+            SaveType::Unknown => {
+                self.set_save_type(if block >= 64 { SaveType::Eeprom16k } else { SaveType::Eeprom4k });
+                self.save_probed = true;
+            }
+            SaveType::Eeprom4k if self.save_probed && block >= 64 => {
+                self.save_type = SaveType::Eeprom16k;
+                self.save.resize(SaveType::Eeprom16k.size(), 0xFF);
+                self.save_dirty = true;
+            }
+            _ => {}
+        }
     }
 
     /// A byte of cartridge space as the PI reads it.
@@ -919,6 +963,9 @@ impl System {
     }
 
     fn cart_write32(&mut self, addr: u32, v: u32) {
+        if (0x0800_0000..=0x0FFF_FFFF).contains(&addr) {
+            self.probe_dom2(addr, addr & 0xF801_0000 == 0x0801_0000);
+        }
         if self.save_type == SaveType::Flash1m && addr & 0xF801_0000 == 0x0801_0000 {
             // the FlashRAM's command register
             if self.flash.command(&mut self.save, v) {
@@ -1050,11 +1097,13 @@ impl System {
                 // Channel 4, the cartridge's EEPROM (n64brew "Joybus Protocol"): Info gives 0080h
                 // (4 Kbit) or 00C0h (16 Kbit) and a status byte (bit 7: write in progress; writes
                 // complete at once here); 04h reads an 8-byte block, 05h writes one and replies
-                // 00h. A 4 Kbit chip ignores the block number's top two bits.
-                (4, 0x00 | 0xFF) if self.save_type.is_eeprom() => {
+                // 00h. A 4 Kbit chip ignores the block number's top two bits. An unknown
+                // cartridge answers as 4 Kbit until its first read or write fixes the chip.
+                (4, 0x00 | 0xFF) if self.save_type.is_eeprom() || self.save_type == SaveType::Unknown => {
                     Some(vec![0x00, if self.save_type == SaveType::Eeprom16k { 0xC0 } else { 0x80 }, 0x00])
                 }
-                (4, 0x04 | 0x05) if self.save_type.is_eeprom() => {
+                (4, 0x04 | 0x05) if self.save_type.is_eeprom() || self.save_type == SaveType::Unknown => {
+                    self.probe_eeprom(self.pif_ram.get(cmd_at + 1).copied().unwrap_or(0) as usize);
                     let blocks = self.save.len() / 8;
                     let block = self.pif_ram.get(cmd_at + 1).copied().unwrap_or(0) as usize % blocks;
                     let a = block * 8;
@@ -1130,6 +1179,7 @@ impl Bus for System {
                 })
             }
             0x0500_0000..=0x1FBF_FFFF => {
+                self.probe_dom2(paddr, false);
                 let v = self.cart_read32(paddr & !3);
                 let low = if size == Size::Dword { self.cart_read32((paddr & !3) + 4) } else { 0 };
                 Ok(lane(v, paddr, size, low))
@@ -1254,6 +1304,7 @@ mod tests {
     #[test]
     fn no_eeprom_means_no_device() {
         let mut sys = system(b"ZZ");
+        sys.set_save_type(SaveType::None);
         assert!(sys.save.is_empty());
         sys.pif_ram = [0; 64];
         sys.pif_ram[4..8].copy_from_slice(&[1, 3, 0x00, 0]);
@@ -1262,6 +1313,53 @@ mod tests {
         sys.pif_commands();
         sys.joybus_execute();
         assert_ne!(sys.pif_ram[5] & 0x80, 0);
+    }
+
+    /// The probe (`savedb`): an unknown cartridge's EEPROM answers as 4 Kbit, its first read fixes
+    /// a 4 Kbit chip and a block past 4 Kbit makes it 16 Kbit, its bytes kept.
+    #[test]
+    fn an_unknown_cartridge_finds_its_eeprom() {
+        let mut sys = system(b"ZZ");
+        assert_eq!(sys.save_type, SaveType::Unknown);
+        let run = |sys: &mut System, cmd: &[u8], rx: u8| {
+            sys.pif_ram = [0; 64];
+            sys.pif_ram[4] = 0xFF;
+            sys.pif_ram[5] = 0xFF;
+            sys.pif_ram[6] = 0xFF;
+            sys.pif_ram[7] = cmd.len() as u8;
+            sys.pif_ram[8] = rx;
+            sys.pif_ram[9..9 + cmd.len()].copy_from_slice(cmd);
+            sys.pif_ram[9 + cmd.len() + rx as usize] = 0xFE;
+            sys.pif_ram[63] = 1;
+            sys.pif_commands();
+            sys.joybus_execute();
+            sys.pif_ram[9 + cmd.len()..9 + cmd.len() + rx as usize].to_vec()
+        };
+        assert_eq!(run(&mut sys, &[0x00], 3), [0x00, 0x80, 0x00], "Info: 4 Kbit");
+        assert_eq!(sys.save_type, SaveType::Unknown, "Info alone fixes nothing");
+        let mut w = vec![0x05, 3];
+        w.extend_from_slice(&[0xAB; 8]);
+        run(&mut sys, &w, 1);
+        assert_eq!((sys.save_type, sys.save.len(), sys.save[24]), (SaveType::Eeprom4k, 512, 0xAB));
+        run(&mut sys, &[0x04, 200], 8);
+        assert_eq!((sys.save_type, sys.save.len(), sys.save[24]), (SaveType::Eeprom16k, 2048, 0xAB));
+        // a table row never changes size
+        let mut sm = system(b"SM");
+        run(&mut sm, &[0x04, 200], 8);
+        assert_eq!(sm.save_type, SaveType::Eeprom4k);
+    }
+
+    /// The probe on PI domain 2: the FlashRAM's command register fixes FlashRAM, a plain access
+    /// at 0800_0000h SRAM.
+    #[test]
+    fn an_unknown_cartridge_finds_its_pi_chip() {
+        let mut sys = system(b"ZZ");
+        sys.write(0x0801_0000, 0xE100_0000, Size::Word).unwrap();
+        assert_eq!((sys.save_type, sys.save.len()), (SaveType::Flash1m, 128 << 10));
+        assert_eq!(sys.read(0x0800_0000, Size::Word).unwrap(), 0x1111_8001);
+        let mut sys = system(b"ZZ");
+        sys.read(0x0800_0000, Size::Word).unwrap();
+        assert_eq!((sys.save_type, sys.save.len()), (SaveType::Sram32k, 32 << 10));
     }
 
     /// A frame written once runs again on every read (n64brew "PIF-NUS": parsing on the command

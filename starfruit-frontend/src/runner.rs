@@ -35,8 +35,10 @@ pub struct Field {
     /// Fields the machine had run after this one.
     #[cfg_attr(not(test), allow(dead_code))]
     pub frames: u64,
-    /// The cartridge save as this field left it, when the game wrote it during the field.
+    /// The cartridge save as this field left it, when the game wrote it during the field, and
+    /// its file's extension (the chip may have been found during the field: `savedb`).
     pub save: Option<Vec<u8>>,
+    pub save_ext: &'static str,
 }
 
 impl Field {
@@ -48,7 +50,7 @@ impl Field {
         c.drain_audio(&mut audio);
         let save = if c.save_dirty() { c.save_data() } else { None };
         let (f, w, h) = c.frame();
-        Field { frame: f.to_vec(), w, h, audio, frames: c.frame_count(), save }
+        Field { frame: f.to_vec(), w, h, audio, frames: c.frame_count(), save, save_ext: c.save_ext() }
     }
 }
 

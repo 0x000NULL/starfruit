@@ -100,6 +100,9 @@ impl N64 {
         sys.save_type = self.sys.save_type;
         sys.save = std::mem::take(&mut self.sys.save);
         sys.save_dirty = self.sys.save_dirty;
+        sys.save_probed = self.sys.save_probed;
+        // So do the controllers and their paks (a Controller Pak is on disk like the save chip).
+        sys.ports = std::mem::take(&mut self.sys.ports);
         cpu.cached = !self.reference;
         sys.set_rdp_threaded(self.sys.rdp.threaded);
         self.cpu = cpu;
@@ -110,7 +113,16 @@ impl N64 {
         Ok(())
     }
 
-    /// The cartridge's save memory (EEPROM), to keep on disk; empty when it has none.
+    /// The save chip a save file says the cartridge has (`savedb::SaveType::from_file`), for a
+    /// cartridge the table does not know: set before the game runs, blank, with the file's bytes
+    /// loaded over it by `set_save_ram`.
+    pub fn set_save_type(&mut self, t: savedb::SaveType) {
+        self.sys.set_save_type(t);
+        self.sys.save_probed = true;
+    }
+
+    /// The cartridge's save memory (EEPROM, SRAM or FlashRAM), to keep on disk; empty when it has
+    /// none or the probe has not found it yet.
     pub fn save_ram(&self) -> &[u8] {
         &self.sys.save
     }

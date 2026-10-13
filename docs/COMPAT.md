@@ -159,6 +159,33 @@ libdragon logs its own estimate of the rate (31995 Hz for 32000 asked), not the 
 at (48681812 / 1521 = 32006.45 Hz); the gate checks DACRATE and the divisor, and the log only
 loosely.
 
+## Save types (M5)
+
+`savedb.rs` holds only rows verified here; no emulator's database (INI, RDB or otherwise) is used,
+not even to check one (2026-10-13). Each row was verified by running the game with
+its row ignored (the type forced to the probe) and recording what the probe fixed and when.
+
+| Code | Title | Chip | Verified by |
+|---|---|---|---|
+| SM | Super Mario 64 | EEPROM 4 Kbit | probe: EEPROM at field 30; no block past 4 Kbit in 1800 fields; the M3 exit run saves and reloads it |
+| KT | Mario Kart 64 | EEPROM 4 Kbit | probe: EEPROM at field 32; no block past 4 Kbit in 1800 fields |
+| FX | Star Fox 64 | EEPROM 4 Kbit | probe: EEPROM at field 34; no block past 4 Kbit in 1800 fields |
+| GE | GoldenEye 007 | EEPROM 4 Kbit | probe: EEPROM at field 69; no block past 4 Kbit in 1800 fields |
+| ZL | The Legend of Zelda: Ocarina of Time | SRAM 256 Kbit | probe: SRAM at field 260 (a DMA from 0800_0000h) |
+| MQ | Paper Mario | FlashRAM 1 Mbit | probe: FlashRAM at field 34 (a command register write) |
+
+**The probe** (any cartridge not in the table; `savedb`'s module docs):
+- The joybus EEPROM answers Info as 4 Kbit. The first read or write fixes a 4 Kbit chip. A block
+  number of 64 or more, beyond 4 Kbit, makes it 16 Kbit and keeps its bytes. Only a probed chip
+  grows; a table row never does. A game that checks for the 16 Kbit ID before its first write
+  would be told 4 Kbit. If one is seen, the fix is a verified table row, not a change to the
+  rules.
+- On PI domain 2, a write to the FlashRAM command register (0801_0000h) fixes FlashRAM (the
+  MN63F8MPN model below). A read or write in 0800_0000h-0800_7FFFh, by DMA or I/O, fixes SRAM.
+- The type then lives in the save file: its extension and size (`.eep` 512 or 2048 bytes, `.sra`
+  32 KiB, `.fla` 128 KiB). The frontend sets it from the file before the game runs, so it cannot
+  flip on a later boot. The library shows such a cartridge's save as "found when played".
+
 ## Saves and paks (M5)
 
 - **SRAM** (Ocarina of Time): 32 KiB at 0800_0000h, mirrored every 32 KiB, read and written by PI
