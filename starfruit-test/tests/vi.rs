@@ -2,7 +2,9 @@
 //! scaled by X/Y_SCALE in the standard's visible area. tests/golden.toml `[vi]` holds
 //! `"<run>-<name>@<field>" = "<hash>"`, reviewed from a contact sheet:
 //! `imagesize-*` runs rasky's n64-vi-imagesize with `tests/input/imagesize.toml` (each window edge
-//! moved, into the overscan too), `hello-*` Starfruit's hello.z64.
+//! moved, into the overscan too), `hello-*` Starfruit's hello.z64, `interlace-*` Starfruit's
+//! interlace.z64 (640x480 interlaced: even lines Paper, odd lines Ink; the pictures are woven
+//! field by field as the desktop shows them, `N64::vi_output_weave`).
 //!
 //! `STARFRUIT_VI_OUT=<dir>` writes each checkpoint's picture there as `<key>.png`.
 
@@ -36,12 +38,13 @@ fn check(run: &str, rom: PathBuf, script: &InputScript, pins: &[(String, u32, Op
     let out = std::env::var_os("STARFRUIT_VI_OUT").map(PathBuf::from);
     let mut n64 = starfruit_core::N64::new(open(&rom).unwrap(), true);
     let mut problems = Vec::new();
+    let mut prev = starfruit_core::Frame { width: 0, height: 0, rgba: Vec::new() };
     run_with_input(&mut n64, script, 0, end, |field, n64| {
+        let tv = n64.vi_output_weave(&prev);
         for (name, at, want) in &mine {
             if *at != field {
                 continue;
             }
-            let tv = n64.vi_output();
             let got = frame_hash(&tv);
             eprintln!("{name}@{at}: {got:016x}");
             if let Some(dir) = &out {
@@ -53,6 +56,7 @@ fn check(run: &str, rom: PathBuf, script: &InputScript, pins: &[(String, u32, Op
                 None => problems.push(format!("{name}@{at}: not pinned ({got:016x})")),
             }
         }
+        prev = tv;
     })
     .unwrap();
     problems
@@ -62,9 +66,23 @@ fn check(run: &str, rom: PathBuf, script: &InputScript, pins: &[(String, u32, Op
 fn vi_pictures() {
     let pins = pins();
     let mut problems = check("hello", repo_root().join("tests/roms/bin/hello.z64"), &InputScript::default(), &pins);
+    problems.extend(check("interlace", repo_root().join("tests/roms/bin/interlace.z64"), &InputScript::default(), &pins));
     if let Some(dir) = tests_dir() {
         let script = InputScript::load(&repo_root().join("tests/input/imagesize.toml")).unwrap();
         problems.extend(check("imagesize", dir.join("imagesize/imagesize.z64"), &script, &pins));
     }
     assert!(problems.is_empty(), "VI pictures:\n{}", problems.join("\n"));
+}
+
+/// The interlace ROM reads VI_V_CURRENT's field bit at the start of 8 fields in a row: it must
+/// alternate.
+#[test]
+fn the_field_bit_alternates() {
+    let mut n64 = starfruit_core::N64::new(open(&repo_root().join("tests/roms/bin/interlace.z64")).unwrap(), true);
+    for _ in 0..30 {
+        n64.run_frame();
+    }
+    let bits: Vec<char> = n64.tty().lines().filter_map(|l| l.strip_prefix("field ")).filter_map(|l| l.chars().last()).collect();
+    assert_eq!(bits.len(), 8, "{}", n64.tty());
+    assert!(bits.windows(2).all(|w| w[0] != w[1]), "the field bit does not alternate: {bits:?}");
 }

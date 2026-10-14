@@ -136,8 +136,10 @@ source describes their algorithms beyond their purpose: the AA filter on partial
 (every exit title sets AA_ALWAYS; the likely cause of SM64's cheek specks), divot (SM64, OoT,
 MK64, GoldenEye, Paper Mario), dedither (all six), gamma's dither. Also not modelled: the few
 blank pixels after H_START, and the X_SCALE errata (REPLICATE 16-bit with X_SCALE <= 200h and
-H_START < 128; X_SCALE above 800h/E00h). Interlace bobs the current field (no weave of the
-previous one).
+H_START < 128; X_SCALE above 800h/E00h). Interlace: each field's picture shows its own lines
+(field 1 half a line lower); `vi::weave` keeps the other field's rows from the previous picture,
+as the desktop shows it. Starfruit's `tests/roms/interlace` (640x480, even lines Paper, odd Ink)
+is pinned woven, and its log of VI_V_CURRENT's field bit must alternate.
 
 ## Known gaps (M1)
 

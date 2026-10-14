@@ -127,3 +127,19 @@ static GAMMA: [u8; 256] = {
     }
     t
 };
+
+/// An interlaced TV picture with the other field's rows kept from `prev` (the last picture shown):
+/// the current field fills the rows of its parity (field 1 is the lower one, half a line down),
+/// so the two fields together make the full 474-row picture. Progressive pictures, or a `prev`
+/// of another size, are returned as `cur`.
+pub fn weave(cur: Frame, prev: &Frame, field: u32) -> Frame {
+    if cur.height != 2 * 237 || prev.width != cur.width || prev.height != cur.height {
+        return cur;
+    }
+    let mut out = cur;
+    let row = (out.width * 4) as usize;
+    for y in (0..out.height as usize).filter(|y| (*y as u32 & 1) != (field & 1)) {
+        out.rgba[y * row..(y + 1) * row].copy_from_slice(&prev.rgba[y * row..(y + 1) * row]);
+    }
+    out
+}

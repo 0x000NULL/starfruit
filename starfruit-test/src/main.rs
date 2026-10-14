@@ -81,9 +81,14 @@ fn run() -> Result<bool> {
         }
     };
     let mut stopped = false;
-    for _ in 0..args.frames {
+    // With --vi: the TV picture of the field before the last, for the interlace weave.
+    let mut prev_tv = starfruit_core::Frame { width: 0, height: 0, rgba: Vec::new() };
+    for i in 0..args.frames {
         if stopped {
             break;
+        }
+        if args.vi.is_some() && i + 1 == args.frames {
+            prev_tv = n64.vi_output();
         }
         match args.trace {
             None => n64.run_frame(),
@@ -132,7 +137,7 @@ fn run() -> Result<bool> {
         starfruit_test::write_png(&frame, p)?;
     }
     if let Some(p) = &args.vi {
-        let tv = n64.vi_output();
+        let tv = n64.vi_output_weave(&prev_tv);
         let ctrl = n64.sys.vi.regs[starfruit_core::system::vi_reg::CTRL];
         println!("vi {}x{} {:016x} ctrl {ctrl:08x}", tv.width, tv.height, starfruit_test::frame_hash(&tv));
         starfruit_test::write_png(&tv, p)?;

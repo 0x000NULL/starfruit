@@ -103,6 +103,8 @@ pub struct Console {
     /// The picture is the VI's TV output (`N64::vi_output`, Settings › Picture: TV), not the
     /// framebuffer window (`N64::frame`).
     tv: bool,
+    /// The last TV picture, for the interlace weave (`N64::vi_output_weave`).
+    tv_prev: starfruit_core::Frame,
     /// The last frame, 0RGB, `frame_w` x `frame_h`.
     frame: Vec<u32>,
     frame_w: usize,
@@ -127,6 +129,7 @@ impl Console {
             pak,
             expansion_pak,
             tv: false,
+            tv_prev: starfruit_core::Frame { width: 0, height: 0, rgba: Vec::new() },
             frame: Vec::new(),
             frame_w: 0,
             frame_h: 0,
@@ -253,7 +256,16 @@ impl Console {
 
     /// Take the VI's picture.
     pub fn refresh_frame(&mut self) {
-        let f = if self.tv { self.n64.vi_output() } else { self.n64.frame() };
+        let f = if self.tv {
+            let f = self.n64.vi_output_weave(&self.tv_prev);
+            // Only an interlaced picture is woven with the next one.
+            if f.height > 237 {
+                self.tv_prev = f.clone();
+            }
+            f
+        } else {
+            self.n64.frame()
+        };
         self.frame_w = f.width as usize;
         self.frame_h = f.height as usize;
         self.frame.clear();

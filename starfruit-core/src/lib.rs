@@ -311,4 +311,9 @@ impl N64 {
     pub fn vi_output(&self) -> Frame {
         vi::output(&self.sys)
     }
+
+    /// `vi_output` with an interlaced picture's other field kept from `prev` (`vi::weave`).
+    pub fn vi_output_weave(&self, prev: &Frame) -> Frame {
+        vi::weave(vi::output(&self.sys), prev, self.sys.vi.field)
+    }
 }
