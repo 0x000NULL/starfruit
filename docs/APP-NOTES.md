@@ -30,3 +30,12 @@ frontend implements the queue at M3 and is the reference for the apps.
 
 No ABI change is needed: the queue lives entirely in the host, around the existing run-a-frame
 call.
+
+## The TV picture (an option for later)
+
+Since M7 the desktop shows `N64::vi_output`: the framebuffer placed and scaled by the VI's
+registers inside the standard's visible area (640 pixels wide, 237 lines, 474 interlaced), with
+the black border a game leaves around a smaller picture. The FFI's frame is still the framebuffer
+window (`N64::frame`), which costs nothing extra. Offering the TV picture to the apps would need a
+CORE-ABI revision (another frame call or a setting) and costs about 1 ms a field on the development PC; it is
+not proposed for v1.5.

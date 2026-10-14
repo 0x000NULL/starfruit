@@ -168,6 +168,8 @@ pub struct View<'a> {
     pub fps: f64,
     /// The frame queue is on (`runner`): emulation runs up to 2 fields ahead.
     pub queue: bool,
+    /// The picture is the VI's TV output (Settings › Picture).
+    pub tv: bool,
     pub slots: &'a SlotSet,
     /// The slot F5/F7 act on (1..=8).
     pub slot: u8,
@@ -204,6 +206,8 @@ pub enum Outcome {
     SetFit(ScreenFit),
     /// The frame queue on (true) or off.
     SetQueue(bool),
+    /// The picture: the VI's TV output (true) or the framebuffer.
+    SetPicture(bool),
     QuitToLibrary,
     FullScreen,
     /// The resume question's answer: true = resume.
@@ -221,10 +225,11 @@ pub enum Item {
     States,
     Screen,
     Queue,
+    Picture,
     Quit,
 }
 
-const ITEMS: [Item; 9] = [
+const ITEMS: [Item; 10] = [
     Item::Resume,
     Item::SaveState,
     Item::LoadState,
@@ -233,6 +238,7 @@ const ITEMS: [Item; 9] = [
     Item::States,
     Item::Screen,
     Item::Queue,
+    Item::Picture,
     Item::Quit,
 ];
 
@@ -247,6 +253,7 @@ enum Hit {
     Slot(u8),
     Fit(ScreenFit),
     Queue(bool),
+    Picture(bool),
     ResumeYes,
     ResumeNo,
 }
@@ -329,6 +336,7 @@ impl GameScreen {
             }
             Item::Screen => Outcome::SetFit(if v.fit == ScreenFit::Integer { ScreenFit::Fill } else { ScreenFit::Integer }),
             Item::Queue => Outcome::SetQueue(!v.queue),
+            Item::Picture => Outcome::SetPicture(!v.tv),
             Item::Quit => Outcome::QuitToLibrary,
         }
     }
@@ -354,6 +362,10 @@ impl GameScreen {
                     self.focus = Item::Queue;
                     return Outcome::SetQueue(on);
                 }
+                Some(Hit::Picture(tv)) => {
+                    self.focus = Item::Picture;
+                    return Outcome::SetPicture(tv);
+                }
                 _ => {}
             }
         }
@@ -375,6 +387,7 @@ impl GameScreen {
                         }
                         Item::Screen => return Outcome::SetFit(if right { ScreenFit::Fill } else { ScreenFit::Integer }),
                         Item::Queue => return Outcome::SetQueue(!right),
+                        Item::Picture => return Outcome::SetPicture(!right),
                         _ => {}
                     }
                 }
@@ -658,6 +671,15 @@ impl GameScreen {
         self.focus_ring(cv, Item::Queue, Rect::new(segs[0].x, segs[0].y, segs[1].x + segs[1].w - segs[0].x, segs[0].h));
         y += row_h;
         cv.fill_rect(x, y - 1.0, w, 1.0, RULE);
+        // Picture: TV | Framebuffer
+        let row = Rect::new(x, y, w, row_h);
+        text_mid(cv, x, row.cy(), "Picture", &lab);
+        let segs = segmented(cv, x + w, row.cy(), &["TV", "Framebuffer"], if v.tv { 0 } else { 1 });
+        self.hits.push((segs[0], Hit::Picture(true)));
+        self.hits.push((segs[1], Hit::Picture(false)));
+        self.focus_ring(cv, Item::Picture, Rect::new(segs[0].x, segs[0].y, segs[1].x + segs[1].w - segs[0].x, segs[0].h));
+        y += row_h;
+        cv.fill_rect(x, y - 1.0, w, 1.0, RULE);
 
         // Quit to library · save written
         let by = (p.y + p.h - if tight { 22.0 } else { PAD_X + 22.0 }).max(y + 22.0);
@@ -842,6 +864,7 @@ mod tests {
             game: "Hello",
             fps: 59.83,
             queue: true,
+            tv: true,
             slots,
             slot: 1,
             fast: false,
@@ -917,6 +940,10 @@ mod tests {
         assert_eq!(s.update(&act(Action::Left), &v), Outcome::SetQueue(true));
         v.queue = false;
         assert_eq!(s.update(&enter, &v), Outcome::SetQueue(true));
+        s.update(&act(Action::Down), &v);
+        assert_eq!((s.focus, s.update(&enter, &v)), (Item::Picture, Outcome::SetPicture(false)), "TV is on: Enter shows the framebuffer");
+        assert_eq!(s.update(&act(Action::Left), &v), Outcome::SetPicture(true));
+        assert_eq!(s.update(&act(Action::Right), &v), Outcome::SetPicture(false));
         s.update(&act(Action::Down), &v);
         assert_eq!((s.focus, s.update(&enter, &v)), (Item::Quit, Outcome::QuitToLibrary));
     }

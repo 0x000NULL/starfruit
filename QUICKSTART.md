@@ -30,8 +30,10 @@ panel close the program instead of opening the library.
 
 ## The picture
 
-Every picture the console makes (320 or 640 pixels wide, 240 or 480 lines) is shown at 4:3, as
-a TV shows it. Integer scaling scales the 240-line picture by whole steps.
+The picture is shown as a TV shows it, at 4:3: placed and scaled by the console's video
+registers, with the black border a game leaves around a smaller picture. The pause panel's
+*Picture* switch shows the game's framebuffer itself instead. Integer scaling scales the lines by
+whole steps.
 
 ## Controllers (defaults, rebindable in Settings)
 

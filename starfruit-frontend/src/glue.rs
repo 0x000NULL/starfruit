@@ -100,6 +100,9 @@ pub struct Console {
     pak: Pak,
     /// The machine has the Expansion Pak (a reset keeps it).
     expansion_pak: bool,
+    /// The picture is the VI's TV output (`N64::vi_output`, Settings › Picture: TV), not the
+    /// framebuffer window (`N64::frame`).
+    tv: bool,
     /// The last frame, 0RGB, `frame_w` x `frame_h`.
     frame: Vec<u32>,
     frame_w: usize,
@@ -123,6 +126,7 @@ impl Console {
             ctl: Controllers::default(),
             pak,
             expansion_pak,
+            tv: false,
             frame: Vec::new(),
             frame_w: 0,
             frame_h: 0,
@@ -241,9 +245,15 @@ impl Console {
         p.cpak_dirty = false;
     }
 
+    /// Shows the VI's TV output (true) or the framebuffer window, from the next picture on.
+    pub fn set_tv(&mut self, on: bool) {
+        self.tv = on;
+        self.refresh_frame();
+    }
+
     /// Take the VI's picture.
     pub fn refresh_frame(&mut self) {
-        let f = self.n64.frame();
+        let f = if self.tv { self.n64.vi_output() } else { self.n64.frame() };
         self.frame_w = f.width as usize;
         self.frame_h = f.height as usize;
         self.frame.clear();

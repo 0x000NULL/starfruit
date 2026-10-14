@@ -383,6 +383,11 @@ impl Session {
         self.update_fast();
     }
 
+    /// The picture: the VI's TV output (true) or the framebuffer.
+    pub fn set_tv(&mut self, on: bool) {
+        self.runner.with(|c| c.set_tv(on));
+    }
+
     /// The frame queue on or off.
     pub fn set_queue(&mut self, on: bool) {
         self.runner.set_depth(if on { DEPTH } else { 0 });
@@ -899,6 +904,7 @@ impl App {
         if let Some(s) = self.session.as_mut() {
             s.autosave_frames = self.settings.autosave_frames;
             s.set_queue(self.settings.frame_queue);
+            s.set_tv(self.settings.tv_picture);
             // the pak swaps now; the Expansion Pak waits for the next game
             s.set_pak(self.settings.pak.pak());
             let gain = crate::audio::volume_gain(self.settings.volume);
@@ -1163,6 +1169,7 @@ impl App {
             game: &s.game,
             fps: s.fps.fps,
             queue: s.runner.depth() > 0,
+            tv: settings.tv_picture,
             slots: &s.slots,
             slot,
             fast: s.fast,
@@ -1336,6 +1343,14 @@ impl App {
             Outcome::SetFit(f) => {
                 if self.settings.screen != f {
                     self.settings.screen = f;
+                    self.save_settings();
+                }
+            }
+            Outcome::SetPicture(tv) => {
+                if self.settings.tv_picture != tv {
+                    self.settings.tv_picture = tv;
+                    s.set_tv(tv);
+                    s.show_toast(if tv { "Picture: as a TV shows it" } else { "Picture: the framebuffer" });
                     self.save_settings();
                 }
             }

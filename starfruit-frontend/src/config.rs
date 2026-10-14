@@ -75,6 +75,10 @@ pub struct Cli {
     /// frame-queue misses and the frame hash, then exit.
     #[arg(long, value_name = "N")]
     pub bench: Option<u32>,
+    /// With --bench: take the framebuffer window each field instead of the TV picture the
+    /// desktop shows by default (Settings › Picture).
+    #[arg(long)]
+    pub framebuffer_picture: bool,
     /// Bench / headless: run the RDP on the emulation thread (no worker).
     #[arg(long)]
     pub serial: bool,

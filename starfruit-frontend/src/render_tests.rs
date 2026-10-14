@@ -123,6 +123,7 @@ fn render_game_window() {
             game: &title,
             fps: 59.83,
             queue,
+            tv: true,
             slots: &slots,
             slot: 1,
             fast: false,

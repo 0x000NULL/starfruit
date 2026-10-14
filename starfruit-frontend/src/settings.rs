@@ -303,6 +303,9 @@ pub struct Settings {
     /// heavy field does not drop a frame; off, each field is emulated just before it is shown
     /// (the lowest input lag, for fast machines).
     pub frame_queue: bool,
+    /// The picture as a TV shows it (the VI's placement and scaling, `N64::vi_output`); off,
+    /// the framebuffer itself.
+    pub tv_picture: bool,
     /// Resume where the last session quit.
     pub resume: ResumeMode,
     /// The library tab last shown.
@@ -337,6 +340,7 @@ impl Default for Settings {
             pak: PakChoice::Rumble,
             expansion_pak: true,
             frame_queue: true,
+            tv_picture: true,
             resume: ResumeMode::Ask,
             library_tab: LibraryTab::All,
             window: None,
@@ -347,7 +351,7 @@ impl Default for Settings {
 }
 
 /// Every key this version writes.
-const KNOWN_KEYS: [&str; 19] = [
+const KNOWN_KEYS: [&str; 20] = [
     "picture",
     "screen",
     "ff_limit",
@@ -364,6 +368,7 @@ const KNOWN_KEYS: [&str; 19] = [
     "pak",
     "expansion_pak",
     "frame_queue",
+    "tv_picture",
     "resume",
     "library_tab",
     "window",
@@ -404,6 +409,7 @@ impl Settings {
         field!(pak);
         field!(expansion_pak);
         field!(frame_queue);
+        field!(tv_picture);
         field!(resume);
         field!(library_tab);
         field!(window);

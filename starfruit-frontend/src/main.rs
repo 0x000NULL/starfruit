@@ -182,7 +182,8 @@ fn write_wav(path: &std::path::Path, frames: &[[i16; 2]], rate: u32) -> Result<(
     std::fs::write(path, b).map_err(|e| anyhow!("{}: {e}", path.display()))
 }
 
-/// `--bench N`: N fields unpaced, the picture taken every field, then one line: title, fields,
+/// `--bench N`: N fields unpaced, the picture taken every field (the TV picture unless
+/// `--framebuffer-picture`), then one line: title, fields,
 /// fields per second, speed against NTSC (60), the worst field time (overall and after field
 /// 60), the 50th, 90th, 99th and 99.9th percentile field times after field 60, the frame-queue
 /// misses at Q = 1, 2, 3 and the smallest margin at Q = 2, the frame hash.
@@ -196,14 +197,15 @@ fn bench(cli: &Cli) -> Result<()> {
     let mut steady = Vec::with_capacity(fields as usize);
     let t0 = Instant::now();
     let mut last = t0;
-    let mut frame = n64.frame();
+    let picture = |n64: &starfruit_core::N64| if cli.framebuffer_picture { n64.frame() } else { n64.vi_output() };
+    let mut frame = picture(&n64);
     // What each field cost, in seconds (the frame-queue simulation).
     let mut costs = Vec::with_capacity(fields as usize);
     for f in 1..=fields {
         let (buttons, stick) = script.input(f - 1)?;
         n64.set_pad(buttons, stick);
         n64.run_frame();
-        frame = n64.frame();
+        frame = picture(&n64);
         let now = Instant::now();
         let dt = (now - last).as_secs_f64();
         costs.push(dt);
