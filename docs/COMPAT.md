@@ -382,14 +382,27 @@ its row ignored (the type forced to the probe) and recording what the probe fixe
 Carts in `STARFRUIT_ROMS` (sha1s in its MANIFEST). "Boots": the IPL3 accepts the seed and
 hands over to the game; nothing renders before the RSP and RDP (M2).
 
-| Title | CIC (IPL3 CRC) | Save | Status |
-|---|---|---|---|
-| Super Mario 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K (M3) | plays: file A, the intro, Mario on the castle grounds (M5 checkpoints; the M3 play run) |
-| The Legend of Zelda: Ocarina of Time (USA) (Rev 2) | 6105 (98BC2C86h) | SRAM | plays: the title, a new file (SRAM written), the opening, Link under control in his house (M6) |
-| Mario Kart 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K, Controller Pak | plays: a four-player race in split screen, a Controller Pak in each controller |
-| GoldenEye 007 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | plays: the Dam on Agent: the intro cinematic, then the PPK and ammo counter, walking and strafing |
-| Star Fox 64 (USA) (Rev 1) | 6101 (6170A4A1h) | EEPROM 4K, Rumble Pak | plays: Corneria, firing and bombs; runs the Rumble Pak |
-| Paper Mario (USA) | 6103 (0B050EE0h) | FlashRAM | plays the prologue: a new file (FlashRAM written), to the castle party |
+| Title | `game_id` (save stem) | CIC (IPL3 CRC) | Save | Status |
+|---|---|---|---|---|
+| Super Mario 64 (USA) | `nsme-635a2bff` | 6102 (90BB6CB5h) | EEPROM 4K (M3) | plays: file A, the intro, Mario on the castle grounds (M5 checkpoints; the M3 play run) |
+| The Legend of Zelda: Ocarina of Time (USA) (Rev 2) | `czle-693ba2ae` | 6105 (98BC2C86h) | SRAM | plays: the title, a new file (SRAM written), the opening, Link under control in his house (M6) |
+| Mario Kart 64 (USA) | `nkte-3e5055b6` | 6102 (90BB6CB5h) | EEPROM 4K, Controller Pak | plays: a four-player race in split screen, a Controller Pak in each controller |
+| GoldenEye 007 (USA) | `ngee-dcbc50d1` | 6102 (90BB6CB5h) | EEPROM 4K | plays: the Dam on Agent: the intro cinematic, then the PPK and ammo counter, walking and strafing |
+| Star Fox 64 (USA) (Rev 1) | `nfxe-ba780ba0` | 6101 (6170A4A1h) | EEPROM 4K, Rumble Pak | plays: Corneria, firing and bombs; runs the Rumble Pak |
+| Paper Mario (USA) | `nmqe-65eee53a` | 6103 (0B050EE0h) | FlashRAM | plays the prologue: a new file (FlashRAM written), to the castle party |
+
+**Speed on the desktop** (the development PC, `starfruit --bench N --input tests/input/<script>.toml`, dist,
+one CCD, 3c636ef, 2026-10-14): each title over its whole scripted run, the frame-queue gate's
+numbers (Q = 2 misses, the smallest slack).
+
+| Title | Run | fps | p99 | Q2 misses / slack | What is heavy |
+|---|---|---|---|---|---|
+| Super Mario 64 | `sm64-play`, 3780 fields | 147.8 | 17.1 ms | 0 / +10.0 ms | |
+| Ocarina of Time | `oot-start`, 16200 | 156.8 | 17.6 ms | 1 / -1.2 ms | one field |
+| Mario Kart 64 | `mk64-4p`, 2700 | 206.5 | 11.9 ms | 0 / +13.9 ms | |
+| GoldenEye 007 | `ge-dam`, 4380 | 65.6 | 55.6 ms | 1427 | the RSP: ~913k RSP instructions a field in play (near the real RSP's 1.04M), CPU 759k |
+| Star Fox 64 | `sf64-corneria`, 8460 | 130.6 | 16.9 ms | 0 / +1.2 ms | |
+| Paper Mario | `pm-prologue`, 6720 | 63.4 | 31.9 ms | 4504 | its idle thread is `j self` + NOP, which the idle fast path does not know (96% of its instructions); open |
 
 **M5 checkpoints** (`starfruit-test/tests/compat.rs`, `tests/compat.toml`, the scripts in
 `tests/input/`; reviewed from a contact sheet, 2026-10-13, 44 frames). Each
