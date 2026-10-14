@@ -369,8 +369,9 @@ impl RdpUnit {
             _ => {
                 let (s0, t0, s1, t1) = (sl >> 2, tl >> 2, sh >> 2, th >> 2);
                 (s1 >= s0 && t1 >= t0).then(|| {
-                    let at = |t: i32, s: i32| img.addr.wrapping_add(((t as u32).wrapping_mul(img.width).wrapping_add(s as u32)) << 1);
-                    (at(t0, s0), at(t1, s1).wrapping_add(2))
+                    // Whole 64-bit words of the image's texels from each row's start.
+                    let at = |t: i32| img.addr.wrapping_add(((t as u32).wrapping_mul(img.width).wrapping_add(s0 as u32)).wrapping_mul(bits) / 8);
+                    (at(t0), at(t1).wrapping_add(((s1 - s0 + 1) as u32 * bits).div_ceil(64) * 8))
                 })
             }
         };

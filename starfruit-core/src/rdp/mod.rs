@@ -434,7 +434,14 @@ impl Rdp {
         }
     }
 
-    /// Load TLUT: 16-bit entries, each written four times (one per TMEM bank).
+    /// Load TLUT: 16-bit entries, each written four times (one per TMEM bank). With the documented
+    /// setup (16-bit image, 4-bit tile) every texel is an entry, one TMEM word apart. Other sizes,
+    /// as krom's LoadTLUT hardware captures show (docs/COMPAT.md): the span is counted in the
+    /// image's texels and read a 64-bit word at a time; a 16-bit image gives an entry per halfword,
+    /// an 8- or 32-bit image one per word (its first halfword). Entries land `32 << tile size >>
+    /// image size` bytes apart, rounded down to a word (with a 32-bit image and a 4-bit tile each
+    /// odd entry overwrites the even one before it); a 32-bit tile halves the
+    /// address and splits the copies over the two TMEM halves, as its texels are.
     fn load_tlut(&mut self, w: u64, mem: &Src) {
         let (ti, sl, tl, sh, th) = Self::load_args(w);
         let tile = &mut self.tiles[ti];
@@ -442,17 +449,42 @@ impl Rdp {
         let tile = *tile;
         let img = self.tex_img;
         let (s0, t0, s1, t1) = (sl >> 2, tl >> 2, sh >> 2, th >> 2);
-        let mut dst = tile.addr * 8;
+        if s1 < s0 || t1 < t0 {
+            return;
+        }
+        let bits = 4u32 << img.size;
+        // Bytes between entries: one per halfword for 16-bit images, one per word otherwise.
+        let stride = (32u32 << tile.size) >> img.size.max(1);
+        let per_word = if img.size == 2 { 4 } else { 1 };
+        let base = tile.addr * 8;
+        let mut n = 0u32;
         for t in t0..=t1 {
-            for s in s0..=s1 {
-                let src = img.addr + ((t as u32 * img.width + s as u32) << 1);
-                let (hi, lo) = (mem.rd8(src), mem.rd8(src + 1));
-                for k in 0..4 {
-                    let a = ((dst + k * 2) & 0xFFF) as usize;
-                    self.tmem[a] = hi;
-                    self.tmem[a + 1] = lo;
+            let src = img.addr + ((t as u32 * img.width + s0 as u32) * bits) / 8;
+            let words = ((s1 - s0 + 1) as u32 * bits).div_ceil(64);
+            for wd in 0..words {
+                for j in 0..per_word {
+                    let at = src + wd * 8 + j * 2;
+                    let (hi, lo) = (mem.rd8(at), mem.rd8(at + 1));
+                    // A word's worth of copies, on a word boundary.
+                    let dst = (n * stride) & !7;
+                    n += 1;
+                    if tile.size == 3 {
+                        let a = (base + dst / 2) & 0x7FF;
+                        for k in 0..2 {
+                            for half in [0, 0x800] {
+                                let p = ((a + k * 2) & 0x7FF) as usize + half;
+                                self.tmem[p] = hi;
+                                self.tmem[p + 1] = lo;
+                            }
+                        }
+                    } else {
+                        for k in 0..4 {
+                            let a = ((base + dst + k * 2) & 0xFFF) as usize;
+                            self.tmem[a] = hi;
+                            self.tmem[a + 1] = lo;
+                        }
+                    }
                 }
-                dst += 8;
             }
         }
     }

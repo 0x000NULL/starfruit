@@ -87,8 +87,22 @@ Every ROM's 60-field frame is pinned in `tests/golden.toml` `[krom_rdp]` (gate:
   IA4's 3-bit I as (i<<5)|(i<<2)|(i>>1), IA8's high nibble replicated, IA16's high byte. TLUT
   type IA reads each palette entry as I in the high byte and A in the low byte (n64brew "Texture
   formats"). Pinned as our output.
-- **other / M7**: LoadTLUT_* with non-standard sizes (a load-TLUT addressing quirk),
-  InternalPalette (the VI's 160→320 horizontal scaler), RDPTex0And1 (the TEX0/TEX1 pipeline
+- **LoadTLUT_*** (M7): all 14 match their reference PNGs pixel for pixel. n64brew documents
+  only the standard setup (16-bit image, 4-bit tile). The other 13 combinations follow a model
+  fitted black-box to krom's captures (`Rdp::load_tlut`):
+  - The span is counted in the image's texels and read a 64-bit word at a time.
+  - A 16-bit image gives an entry per halfword. An 8- or 32-bit image gives one entry per word,
+    its first halfword.
+  - Each entry's four copies land `32 << tile size >> image size` bytes apart, rounded down to
+    a word, so with a 32-bit image and a 4-bit tile each odd entry overwrites the even one.
+  - A 32-bit tile halves the address and splits the copies over the two TMEM halves.
+
+  The general caveat above, that krom's PNGs are not hardware truth, does not apply to this
+  family. The strided, overwritten and split layouts are hardware-only quirks: an emulator
+  rendering the standard rule would draw every combination the same way, as Starfruit did
+  before (13 identical pictures). The one assumption the captures don't cover: sizes beyond
+  these 14 combinations (for example a 4-bit image) follow the same formula by extrapolation.
+- **other / M7**: InternalPalette (the VI's 160→320 horizontal scaler), RDPTex0And1 (the TEX0/TEX1 pipeline
   hazards), AlphaCoverage (coverage corner cases).
 
 **Antialiasing with Z** (raster.rs): an antialiased edge pixel blends with memory only when its
