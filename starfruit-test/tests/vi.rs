@@ -9,7 +9,7 @@
 //! `STARFRUIT_VI_OUT=<dir>` writes each checkpoint's picture there as `<key>.png`.
 
 use starfruit_test::input::{InputScript, run_with_input};
-use starfruit_test::{frame_hash, open, repo_root, tests_dir, write_png};
+use starfruit_test::{frame_hash, open, repo_root, roms_dir, tests_dir, write_png};
 use std::path::PathBuf;
 
 fn pins() -> Vec<(String, u32, Option<u64>)> {
@@ -85,4 +85,41 @@ fn the_field_bit_alternates() {
     let bits: Vec<char> = n64.tty().lines().filter_map(|l| l.strip_prefix("field ")).filter_map(|l| l.chars().last()).collect();
     assert_eq!(bits.len(), 8, "{}", n64.tty());
     assert!(bits.windows(2).all(|w| w[0] != w[1]), "the field bit does not alternate: {bits:?}");
+}
+
+/// The fast TV picture (`vi::output`: sample tables, each source row decoded once) is bit for bit
+/// the reference path's (`vi::output_reference`), field by field: on hello, interlace and
+/// imagesize (every window edge and scale), and on Super Mario 64 past field 534, where its VI
+/// switches to resampling (when STARFRUIT_ROMS is set).
+#[test]
+fn the_fast_picture_matches_the_reference() {
+    let same = |n64: &starfruit_core::N64, what: &str, field: u32| {
+        let (fast, slow) = (n64.vi_output(), n64.vi_output_reference());
+        assert!(
+            fast.width == slow.width && fast.height == slow.height && fast.rgba == slow.rgba,
+            "{what}@{field}: the fast TV picture differs from the reference"
+        );
+    };
+    for rom in ["hello", "interlace"] {
+        let mut n64 = starfruit_core::N64::new(open(&repo_root().join(format!("tests/roms/bin/{rom}.z64"))).unwrap(), true);
+        for field in 1..=90 {
+            n64.run_frame();
+            same(&n64, rom, field);
+        }
+    }
+    if let Some(dir) = tests_dir() {
+        let script = InputScript::load(&repo_root().join("tests/input/imagesize.toml")).unwrap();
+        let mut n64 = starfruit_core::N64::new(open(&dir.join("imagesize/imagesize.z64")).unwrap(), true);
+        let end = pins().iter().filter(|p| p.0.starts_with("imagesize")).map(|p| p.1).max().unwrap();
+        run_with_input(&mut n64, &script, 0, end, |field, n64| same(n64, "imagesize", field)).unwrap();
+    }
+    if let Some(roms) = roms_dir() {
+        let mut n64 = starfruit_core::N64::new(open(&roms.join("Super Mario 64 (USA).z64")).unwrap(), true);
+        for field in 1..=600 {
+            n64.run_frame();
+            if field >= 500 {
+                same(&n64, "sm64", field);
+            }
+        }
+    }
 }
