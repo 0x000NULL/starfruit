@@ -57,6 +57,27 @@ fn main() {
         }
         return;
     }
+    if std::env::var_os("BENCH").is_some() {
+        // BENCH=1: fields from..to replayed from a state taken at `from`, best of 5 (build with
+        // --profile dist): the stepped CPU instructions per second over the window, everything
+        // else included (OoT 260-280, the Yaz0 window, has the RSP and RDP idle).
+        let state = n64.save_state();
+        let mut best = f64::MAX;
+        let mut stepped = 0;
+        let reps: u32 = std::env::var("BENCH").unwrap().parse().unwrap_or(5);
+        for _ in 0..reps {
+            n64.load_state(&state).unwrap();
+            let (r0, i0) = (n64.cpu.retired, n64.cpu.idle_retired);
+            let t = std::time::Instant::now();
+            for _ in from..to {
+                n64.run_frame();
+            }
+            best = best.min(t.elapsed().as_secs_f64());
+            stepped = (n64.cpu.retired - r0) - (n64.cpu.idle_retired - i0);
+        }
+        println!("fields {from}-{to}: {stepped} stepped in {:.1} ms best of {reps}: {:.1} stepped MIPS, {:.2} ms per field", best * 1e3, stepped as f64 / best / 1e6, best * 1e3 / (to - from) as f64);
+        return;
+    }
     if std::env::var_os("REAL").is_some() {
         // The real loop (`run_frame`, idle fast path included): per-field stepped and idle counts.
         for f in from..to {

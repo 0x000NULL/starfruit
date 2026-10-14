@@ -87,6 +87,8 @@ impl Done {
 struct Worker {
     tx: Vec<Sender<Arc<Vec<Item>>>>,
     done: Arc<(Mutex<Done>, Condvar)>,
+    /// `Done::all`, published without the lock for the emulation thread's per-access checks.
+    all: Arc<AtomicU64>,
     handles: Vec<JoinHandle<()>>,
     ram: Ram,
 }
@@ -134,6 +136,8 @@ pub struct RdpUnit {
     marked: Vec<u32>,
     /// The byte ranges behind the marks, each with the batch whose draws may write it.
     ranges: Vec<Range>,
+    /// The finished batches when `guard` last pruned: it prunes again only once more are done.
+    pruned: u64,
     /// Nanoseconds the emulation thread waited on the worker (the bench's profile).
     wait_ns: AtomicU64,
 }
@@ -157,6 +161,7 @@ impl RdpUnit {
             marks: vec![false; rdram_size >> PAGE],
             marked: Vec::new(),
             ranges: Vec::new(),
+            pruned: 0,
             wait_ns: AtomicU64::new(0),
         }
     }
@@ -261,6 +266,17 @@ impl RdpUnit {
         if self.marked.is_empty() {
             return;
         }
+        // Batches finished since the last prune: drop their marks now, so that once the worker
+        // is idle every later access returns at the check above (the CPU's RDRAM accesses all
+        // come through here).
+        let done = self.done();
+        if done != self.pruned {
+            self.pruned = done;
+            self.prune();
+            if self.marked.is_empty() {
+                return;
+            }
+        }
         if let Some(b) = self.last_writer(lo, hi) {
             if b > self.sent {
                 self.flush(mem);
@@ -318,7 +334,7 @@ impl RdpUnit {
 
     /// Batches the worker has finished.
     fn done(&self) -> u64 {
-        self.worker.as_ref().map_or(self.sent, |w| w.done.0.lock().unwrap().all())
+        self.worker.as_ref().map_or(self.sent, |w| w.all.load(Ordering::Acquire))
     }
 
     fn wait_idle(&self) {
@@ -441,6 +457,7 @@ fn spawn(rdp: Arc<Mutex<Rdp>>, ram: Ram, count: u32) -> Worker {
         Mutex::new(Done { batches: vec![0; count as usize], busy_ns: vec![0; count as usize], panicked: false }),
         Condvar::new(),
     ));
+    let all = Arc::new(AtomicU64::new(0));
     let mut replicas = vec![rdp.clone()];
     if count > 1 {
         let barrier = Arc::new(Barrier::new(count as usize));
@@ -456,6 +473,7 @@ fn spawn(rdp: Arc<Mutex<Rdp>>, ram: Ram, count: u32) -> Worker {
         let (t, rx): (Sender<Arc<Vec<Item>>>, Receiver<Arc<Vec<Item>>>) = channel();
         tx.push(t);
         let d = done.clone();
+        let all = all.clone();
         let handle = std::thread::Builder::new()
             .name(format!("starfruit-rdp{k}"))
             .spawn(move || {
@@ -483,6 +501,7 @@ fn spawn(rdp: Arc<Mutex<Rdp>>, ram: Ram, count: u32) -> Worker {
                             let mut g = lock.lock().unwrap();
                             g.batches[k] += 1;
                             g.busy_ns[k] += busy;
+                            all.fetch_max(g.all(), Ordering::Release);
                         }
                         cv.notify_all();
                     }
@@ -498,7 +517,7 @@ fn spawn(rdp: Arc<Mutex<Rdp>>, ram: Ram, count: u32) -> Worker {
             .expect("spawning an RDP worker");
         handles.push(handle);
     }
-    Worker { tx, done, handles, ram }
+    Worker { tx, done, all, handles, ram }
 }
 
 impl Clone for RdpUnit {
