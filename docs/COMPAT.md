@@ -102,8 +102,23 @@ Every ROM's 60-field frame is pinned in `tests/golden.toml` `[krom_rdp]` (gate:
   rendering the standard rule would draw every combination the same way, as Starfruit did
   before (13 identical pictures). The one assumption the captures don't cover: sizes beyond
   these 14 combinations (for example a 4-bit image) follow the same formula by extrapolation.
-- **other / M7**: InternalPalette (the VI's 160→320 horizontal scaler), RDPTex0And1 (the TEX0/TEX1 pipeline
-  hazards), AlphaCoverage (coverage corner cases).
+- **RDPTex0And1** (M7): TEX1 follows n64brew's Set Combine Mode hazards. RH#001: in 1-cycle
+  mode TEX1 reads the next pixel's TEX0. RH#002: in 2-cycle mode the second cycle's TEX0 reads
+  TEX1 and its TEX1 reads the next pixel's TEX0. The walker computes S/T at x + 1 for it, and
+  only when the last cycle reads TEX1. Every square matches the reference: row 1 is TEX0 in all
+  five squares, and the 2-cycle blends and outlines line up. What still differs is dither (the
+  reference is undithered) and 112 pixels in row 1's prim-LOD 128 and 192 squares, which read
+  132 where ours read 123. **Open (M7/M8):** that combiner rounding step may be real.
+- **InternalPalette** (M7): matches up to the reference's capture. The PNG is an analog
+  capture, not a framebuffer dump:
+  - square edges blur (169,193,5 between the yellow and a square);
+  - the 0xFF01 fill reads G = 254 where a 5-bit G of 28 expands to 231;
+  - the levels carry a gain with channel crosstalk;
+  - the picture sits about 12 px right.
+
+  Starfruit draws the same squares in the same order with exact 5-bit expansions, and its TV
+  picture of the 160-wide framebuffer lines up. Pinned as our output.
+- **other / M7**: AlphaCoverage (coverage corner cases).
 
 **Antialiasing with Z** (raster.rs): an antialiased edge pixel blends with memory only when its
 depth is within dz of the depth in memory, which is the shared edge of two adjacent triangles of

@@ -114,6 +114,9 @@ struct Pixel {
     shade: [i32; 4],
     s: i32,
     t: i32,
+    /// The next pixel's S and T (x + 1), for TEX1's hazard reads (n64brew RH#001/RH#002).
+    sn: i32,
+    tn: i32,
     z: u32,
     dz: u32,
 }
@@ -435,7 +438,8 @@ impl Rdp {
             let xmaj = (p.xh * 4 + p.dxh * (y as i64 * 4 - y0)) >> 2;
             let dx = ((x as i64) << 16) - xmaj;
             let at = |a: &Attr| a.v + a.de * rows + ((a.dx * dx) >> 16);
-            let (s, t) = if p.tex || p.flat_tex {
+            let st = |dx: i64| {
+                let at = |a: &Attr| a.v + a.de * rows + ((a.dx * dx) >> 16);
                 let (s, t) = (at(&p.attr[S]), at(&p.attr[T]));
                 if rdp.modes.persp && !p.flat_tex {
                     let w = at(&p.attr[W]).max(1);
@@ -444,9 +448,9 @@ impl Rdp {
                 } else {
                     ((s >> 16) as i32, (t >> 16) as i32)
                 }
-            } else {
-                (0, 0)
             };
+            let (s, t) = if p.tex || p.flat_tex { st(dx) } else { (0, 0) };
+            let (sn, tn) = if needs.2 && (p.tex || p.flat_tex) { st(dx + (1 << 16)) } else { (s, t) };
             if copy {
                 // COPY steps once per 64-bit group of pixels: S advances by DsDx per group, the
                 // group's pixels take consecutive texels (as copy_rect does).
@@ -472,7 +476,7 @@ impl Rdp {
             } else {
                 ((at(&p.attr[Z]) >> 13).clamp(0, 0x3FFFF) as u32, (p.dz >> 13).min(0xFFFF) as u32)
             };
-            let px = Pixel { x, y, cvg: cvg8, shade, s, t, z, dz };
+            let px = Pixel { x, y, cvg: cvg8, shade, s, t, sn, tn, z, dz };
             rdp.pixel(mem, &px, p.tile, needs);
         });
     }
@@ -571,30 +575,35 @@ impl Rdp {
 
     /// Which textures the combiner reads (TEX0, TEX1): fixed for a primitive, so `walk_shaded`
     /// asks once.
-    fn tex_needs(&self) -> (bool, bool) {
+    fn tex_needs(&self) -> (bool, bool, bool) {
         let uses = |cyc: usize, v: u8| {
             let s = self.cc[cyc];
             s[0] == v || s[1] == v || s[3] == v || s[2] == v || s[2] == v + 7 || s[4] == v || s[5] == v || s[6] == v || s[7] == v
         };
         let two = self.modes.cycle == CYCLE_2;
-        let need0 = uses(1, 1) || (two && (uses(0, 1) || uses(1, 2)));
-        let need1 = uses(1, 2) || (two && (uses(0, 2) || uses(1, 1)));
-        (need0, need1)
+        // The last cycle's TEX1 is the next pixel's TEX0 (RH#001); in 2-cycle the second cycle's
+        // TEX0 reads TEX1 (RH#002).
+        let need0 = uses(1, 1) || (two && uses(0, 1));
+        let need1 = two && (uses(0, 2) || uses(1, 1));
+        // The last cycle's TEX1: the next pixel's TEX0.
+        (need0, need1, uses(1, 2))
     }
 
-    fn pixel(&mut self, mem: &mut [u8], px: &Pixel, tile: usize, (need0, need1): (bool, bool)) {
+    fn pixel(&mut self, mem: &mut [u8], px: &Pixel, tile: usize, (need0, need1, need_next): (bool, bool, bool)) {
         let m = self.modes;
         let two = m.cycle == CYCLE_2;
         let tex0 = if need0 { self.sample(tile, px.s, px.t) } else { [0; 4] };
         let tex1 = if need1 { self.sample(tile + 1, px.s, px.t) } else { [0; 4] };
+        let next = if need_next { self.sample(tile, px.sn, px.tn) } else { [0; 4] };
         // LOD_FRACTION with LOD off: krom's texture rectangles multiply alpha by it and draw opaque.
         let lod_frac = if m.lod { 0 } else { 255 };
         let c = if two {
             let c0 = self.combine(0, [0; 4], tex0, tex1, px.shade, lod_frac).map(|v| sext9(v & 0x1FF));
-            // Second cycle: TEX0 reads the second texture (n64brew RH#002).
-            self.combine(1, c0, tex1, tex0, px.shade, lod_frac)
+            // Second cycle: TEX0 reads the second texture, TEX1 the next pixel's TEX0 (RH#002).
+            self.combine(1, c0, tex1, next, px.shade, lod_frac)
         } else {
-            self.combine(1, [0; 4], tex0, tex1, px.shade, lod_frac)
+            // 1-cycle: TEX1 reads the next pixel's TEX0 (n64brew RH#001).
+            self.combine(1, [0; 4], tex0, next, px.shade, lod_frac)
         };
         let color = c.map(cc_clamp);
         if self.probe == Some((px.x, px.y)) {
