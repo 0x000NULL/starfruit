@@ -1,6 +1,6 @@
 //! CORE-ABI's tests for starfruit-ffi (fruit-basket-ios `docs/CORE-ABI.md`, "Tests each FFI crate
-//! ships"; the mapping in docs/ffi-v1.5-draft.md), on Starfruit's own MIT test ROMs: no commercial
-//! ROMs.
+//! ships"; the mapping and v1.5 in docs/ffi-v1.5.md), on Starfruit's own MIT test ROMs: no
+//! commercial ROMs.
 
 use starfruit_ffi::*;
 use std::ptr::{null, null_mut};
@@ -11,6 +11,8 @@ const AUDIOTEST: &[u8] = include_bytes!("../../tests/roms/bin/audiotest.z64");
 /// The golden: hello.z64 after 60 frames with no input, FNV-1a 64 over the whole 320 x 237 frame
 /// (approved 2026-10-13, reproduced independently; fbcore pins the same).
 const HELLO_GOLDEN: u64 = 0xd48b_2152_7211_f159;
+/// hello.z64's v1.5 `game_id` (its header's game code and CRC words).
+const HELLO_GAME_ID: &str = "n64-2db94bd5470db650";
 
 struct Core(*mut FbCore);
 
@@ -83,6 +85,11 @@ fn null_is_safe() {
         fb_starfruit_rumble(n, 0, r.as_mut_ptr());
         assert_eq!(r, [0, 0]);
         assert_eq!(fb_starfruit_card_size(n, 0), 0);
+        fb_starfruit_set_pak(n, 0, 2);
+        assert_eq!(fb_starfruit_set_expansion(n, false), FbStatus::ErrArg);
+        let mut id = [7 as std::ffi::c_char; 8];
+        assert_eq!(fb_starfruit_game_id(n, id.as_mut_ptr(), id.len()), 0);
+        assert_eq!(id[0], 0, "a NULL core writes the empty string");
         assert_eq!(fb_starfruit_card_read(n, 0, buf.as_mut_ptr().cast(), 4), 0);
         assert_eq!(fb_starfruit_card_write(n, 0, [0u8; 4].as_ptr(), 4), FbStatus::ErrArg);
         assert!(!fb_starfruit_card_dirty(n, 0));
@@ -96,7 +103,7 @@ fn null_is_safe() {
         assert_eq!(fb_starfruit_state_load(n, [0u8; 4].as_ptr(), 4), FbStatus::ErrArg);
         fb_starfruit_buffer_free(null_mut(), 0);
         fb_starfruit_destroy(n);
-        assert_eq!((fb_starfruit_abi_version(), fb_starfruit_abi_minor()), (1, 3));
+        assert_eq!((fb_starfruit_abi_version(), fb_starfruit_abi_minor()), (1, 5));
     }
 }
 
@@ -240,9 +247,12 @@ fn ports_buttons_and_the_stick_reach_the_controllers() {
 #[test]
 fn controller_paks_by_slot() {
     let c = Core::new(HELLO);
-    assert_eq!(unsafe { fb_starfruit_card_size(c.0, 1) }, 0, "no pak by default");
+    let pak_in = |c: &Core, p: usize| machine(unsafe { &*c.0 }).sys.ports[p].pak;
+    assert_eq!(pak_in(&c, 1), starfruit_core::pak::Pak::None, "no pak by default");
+    assert_eq!(unsafe { fb_starfruit_card_size(c.0, 1) }, 32_768, "v1.5 (b): addressed plugged in or not");
+    assert_eq!(unsafe { fb_starfruit_card_size(c.0, 4) }, 0);
     unsafe { fb_starfruit_card_insert(c.0, 1, true) };
-    assert_eq!(unsafe { fb_starfruit_card_size(c.0, 1) }, 32_768);
+    assert_eq!(pak_in(&c, 1), starfruit_core::pak::Pak::Controller);
     assert_eq!(unsafe { fb_starfruit_card_write(c.0, 1, [0u8; 100].as_ptr(), 100) }, FbStatus::ErrSave);
     let pak: Vec<u8> = (0..32_768).map(|i| (i * 7) as u8).collect();
     assert_eq!(unsafe { fb_starfruit_card_write(c.0, 1, pak.as_ptr(), pak.len()) }, FbStatus::Ok);
@@ -260,5 +270,117 @@ fn controller_paks_by_slot() {
     assert_eq!(c.load(&s), FbStatus::Ok);
     assert_eq!(unsafe { fb_starfruit_card_size(c.0, 1) }, 32_768);
     unsafe { fb_starfruit_card_insert(c.0, 1, false) };
-    assert_eq!(unsafe { fb_starfruit_card_size(c.0, 1) }, 0);
+    assert_eq!(pak_in(&c, 1), starfruit_core::pak::Pak::None);
+    // out of the controller, the pak's bytes are still there to save and restore
+    assert_eq!(unsafe { fb_starfruit_card_read(c.0, 1, back.as_mut_ptr(), back.len()) }, 32_768);
+    assert_eq!(back, pak);
+    let blank = vec![0u8; 32_768];
+    assert_eq!(unsafe { fb_starfruit_card_write(c.0, 1, blank.as_ptr(), blank.len()) }, FbStatus::Ok);
+    assert_eq!(pak_in(&c, 1), starfruit_core::pak::Pak::None, "a write does not plug it in");
+    assert_eq!(unsafe { fb_starfruit_card_read(c.0, 1, back.as_mut_ptr(), back.len()) }, 32_768);
+    assert_eq!(back, blank);
+}
+
+/// v1.5 item 2: one pak per controller, `card_insert(false)` leaves a Rumble Pak alone, a change
+/// is a swap the game sees (status 3), and the choice is a host input.
+#[test]
+fn set_pak_chooses_one_pak() {
+    use starfruit_core::pak::Pak;
+    let c = Core::new(HELLO);
+    let port = |c: &Core, p: usize| machine(unsafe { &*c.0 }).sys.ports[p].clone();
+    unsafe { fb_starfruit_set_pak(c.0, 0, 2) };
+    assert_eq!(port(&c, 0).pak, Pak::Rumble);
+    assert!(port(&c, 0).pak_new, "reads as newly inserted");
+    unsafe { fb_starfruit_card_insert(c.0, 0, false) };
+    assert_eq!(port(&c, 0).pak, Pak::Rumble, "(a): card_insert(false) removes only a Controller Pak");
+    unsafe { fb_starfruit_card_insert(c.0, 0, true) };
+    assert_eq!(port(&c, 0).pak, Pak::Controller, "card_insert(true) = set_pak(1)");
+    unsafe { fb_starfruit_set_pak(c.0, 0, 2) };
+    assert_eq!(port(&c, 0).pak, Pak::Rumble);
+    // the game reads the pak status: 3 newly inserted, then 1
+    let mut m = port(&c, 0);
+    assert_eq!(m.info()[2], 3);
+    assert_eq!(m.info()[2], 1);
+    unsafe { fb_starfruit_set_pak(c.0, 0, 0) };
+    assert_eq!(port(&c, 0).pak, Pak::None);
+    // out of range and unknown kinds do nothing
+    unsafe { fb_starfruit_set_pak(c.0, 4, 1) };
+    unsafe { fb_starfruit_set_pak(c.0, 0, 3) };
+    assert_eq!(port(&c, 0).pak, Pak::None);
+    // a host input: survives reset and a state load
+    unsafe { fb_starfruit_set_pak(c.0, 3, 2) };
+    c.run(5);
+    let s = c.state();
+    unsafe { fb_starfruit_set_pak(c.0, 3, 1) };
+    assert_eq!(c.load(&s), FbStatus::Ok);
+    assert_eq!(port(&c, 3).pak, Pak::Controller, "a state never changes the pak");
+    unsafe { fb_starfruit_reset(c.0) };
+    assert_eq!(port(&c, 3).pak, Pak::Controller);
+}
+
+/// v1.5 item 3: the Expansion Pak is a power-on setting, and a state of the other RDRAM size runs
+/// at its own size until the next reset.
+#[test]
+fn set_expansion_is_a_power_on_setting() {
+    let c = Core::new(HELLO);
+    let rdram = |c: &Core| machine(unsafe { &*c.0 }).sys.rdram.mem.len();
+    assert_eq!(rdram(&c), 8 << 20, "on by default");
+    assert_eq!(unsafe { fb_starfruit_set_expansion(c.0, false) }, FbStatus::Ok);
+    assert_eq!(rdram(&c), 4 << 20, "before the first frame: at once");
+    c.run(60);
+    let f = c.frame();
+    assert!(f.chunks(4).any(|p| p[..3] != f[..3]), "hello.z64 runs on 4 MiB");
+    let small = c.state();
+    assert_eq!(unsafe { fb_starfruit_set_expansion(c.0, true) }, FbStatus::Ok);
+    assert_eq!(rdram(&c), 4 << 20, "after the first frame: not yet");
+    unsafe { fb_starfruit_reset(c.0) };
+    assert_eq!(rdram(&c), 8 << 20, "at the reset");
+    c.run(30);
+    let big = c.state();
+    // the 4 MiB state loads on the 8 MiB setting and runs at 4 MiB
+    assert_eq!(c.load(&small), FbStatus::Ok);
+    assert_eq!(rdram(&c), 4 << 20);
+    c.run(10);
+    let after_small = c.frame();
+    assert_eq!(c.load(&big), FbStatus::Ok);
+    assert_eq!(rdram(&c), 8 << 20);
+    assert_eq!(c.load(&small), FbStatus::Ok);
+    c.run(10);
+    assert_eq!(c.frame(), after_small, "the same 10 frames from the 4 MiB state");
+    // a state claiming another RDRAM size changes nothing
+    let mut odd = small.clone();
+    odd[20..24].copy_from_slice(&(6u32 << 20).to_le_bytes());
+    assert_eq!(c.load(&odd), FbStatus::ErrState);
+    assert_eq!(rdram(&c), 4 << 20);
+    // the next reset brings the setting back
+    unsafe { fb_starfruit_reset(c.0) };
+    assert_eq!(rdram(&c), 8 << 20);
+}
+
+/// v1.5 item 4: `game_id`, snprintf style, the desktop's save stem.
+#[test]
+fn game_id_is_the_save_stem() {
+    let get = |rom: &[u8]| {
+        let c = Core::new(rom);
+        let n = unsafe { fb_starfruit_game_id(c.0, null_mut(), 0) };
+        let mut buf = vec![0x55 as std::ffi::c_char; n + 1];
+        assert_eq!(unsafe { fb_starfruit_game_id(c.0, buf.as_mut_ptr(), buf.len()) }, n);
+        assert_eq!(buf[n], 0);
+        // truncation: cap - 1 bytes and a NUL, the full length returned
+        let mut short = [0x55 as std::ffi::c_char; 4];
+        assert_eq!(unsafe { fb_starfruit_game_id(c.0, short.as_mut_ptr(), 4) }, n);
+        assert_eq!(short[3], 0);
+        assert_eq!(&short[..3], &buf[..3]);
+        let id: String = buf[..n].iter().map(|&b| b as u8 as char).collect();
+        assert!(id.len() <= 32 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'), "{id}");
+        id
+    };
+    let hello = get(HELLO);
+    assert_eq!(hello, HELLO_GAME_ID);
+    // every byte order gives the same key
+    let n64: Vec<u8> = HELLO.chunks(4).flat_map(|c| [c[3], c[2], c[1], c[0]]).collect();
+    let v64: Vec<u8> = HELLO.chunks(2).flat_map(|c| [c[1], c[0]]).collect();
+    assert_eq!(get(&n64), hello);
+    assert_eq!(get(&v64), hello);
+    assert_ne!(get(AUDIOTEST), hello);
 }

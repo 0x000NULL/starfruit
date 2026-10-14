@@ -50,21 +50,50 @@ pub const RESUME_SLOT: u8 = 9;
 /// The library's only system tag.
 pub const SYSTEM_N64: &str = "n64";
 
-/// The cartridge save of `rom`'s game in `saves_dir`: `<rom stem>.eep`. `Session::new` swaps the
-/// extension for the chip's once the cartridge is open (`.sra` SRAM, `.fla` FlashRAM).
-pub fn save_path(saves_dir: &Path, rom: &Path) -> PathBuf {
-    let stem = rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "game".into());
+/// The cartridge save in `saves_dir` for the save stem `stem` (the cartridge's `game_id`, CORE-ABI
+/// v1.5, so the apps' saves are the same files): `<stem>.eep`. `Session` swaps the extension for
+/// the chip's once the cartridge is open (`.sra` SRAM, `.fla` FlashRAM).
+pub fn save_path(saves_dir: &Path, stem: &str) -> PathBuf {
     saves_dir.join(format!("{stem}.eep"))
 }
 
-/// The Controller Pak of controller `port` (0-3) for `rom`'s game in `saves_dir`: `<rom
-/// stem>.mpk` for controller 1, `<rom stem>.p2.mpk` .. `.p4.mpk` for the others.
-pub fn cpak_path(saves_dir: &Path, rom: &Path, port: usize) -> PathBuf {
-    let stem = rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "game".into());
+/// The Controller Pak of controller `port` (0-3) beside the save stem `stem`: `<stem>.mpk` for
+/// controller 1, `<stem>.p2.mpk` .. `.p4.mpk` for the others.
+pub fn cpak_path(saves_dir: &Path, stem: &str, port: usize) -> PathBuf {
     match port {
         0 => saves_dir.join(format!("{stem}.mpk")),
         n => saves_dir.join(format!("{stem}.p{}.mpk", n + 1)),
     }
+}
+
+/// Every file a game's saves use, by suffix: the cartridge's chip and the four Controller Paks.
+const SAVE_SUFFIXES: [&str; 7] = ["eep", "sra", "fla", "mpk", "p2.mpk", "p3.mpk", "p4.mpk"];
+
+/// The v1.5 migration: until v1.5 the desktop named saves for the cartridge file (`<rom
+/// stem>.eep`); now for its `game_id`. Each old file is renamed to the new name when that does not
+/// exist yet; when it does, the old file is left untouched. Returns a line per file it moved or
+/// left.
+pub fn migrate_saves(saves_dir: &Path, old_stem: &str, new_stem: &str) -> Vec<String> {
+    let mut log = Vec::new();
+    if old_stem == new_stem {
+        return log;
+    }
+    for suffix in SAVE_SUFFIXES {
+        let old = saves_dir.join(format!("{old_stem}.{suffix}"));
+        let new = saves_dir.join(format!("{new_stem}.{suffix}"));
+        if !old.is_file() {
+            continue;
+        }
+        if new.exists() {
+            log.push(format!("save migration: kept {} ({} exists)", old.display(), new.display()));
+        } else {
+            match std::fs::rename(&old, &new) {
+                Ok(()) => log.push(format!("save migration: {} -> {}", old.display(), new.display())),
+                Err(e) => log.push(format!("save migration: {}: {e}", old.display())),
+            }
+        }
+    }
+    log
 }
 
 /// The console's hardware as a game starts (Settings › Controls): the pak in every connected
@@ -762,12 +791,36 @@ pub mod tests {
     }
 
     #[test]
-    fn controller_pak_files_are_named_by_rom_and_player() {
+    fn controller_pak_files_are_named_by_stem_and_player() {
         let d = Path::new("D:/saves");
-        let rom = Path::new("E:/n64/Mario Kart 64 (USA).z64");
-        assert_eq!(cpak_path(d, rom, 0), PathBuf::from("D:/saves/Mario Kart 64 (USA).mpk"));
-        assert_eq!(cpak_path(d, rom, 1), PathBuf::from("D:/saves/Mario Kart 64 (USA).p2.mpk"));
-        assert_eq!(cpak_path(d, rom, 3), PathBuf::from("D:/saves/Mario Kart 64 (USA).p4.mpk"));
+        assert_eq!(cpak_path(d, "nkte-3e5055b6", 0), PathBuf::from("D:/saves/nkte-3e5055b6.mpk"));
+        assert_eq!(cpak_path(d, "nkte-3e5055b6", 1), PathBuf::from("D:/saves/nkte-3e5055b6.p2.mpk"));
+        assert_eq!(cpak_path(d, "nkte-3e5055b6", 3), PathBuf::from("D:/saves/nkte-3e5055b6.p4.mpk"));
+    }
+
+    /// v1.5's migration: old-stem files move to the game_id stem; an existing new-stem file is
+    /// never overwritten (the old one stays); other files are not touched.
+    #[test]
+    fn saves_migrate_to_the_game_id() {
+        let dir = temp_dir("migrate");
+        let old = "Mario Kart 64 (USA)";
+        let new = "nkte-3e5055b6";
+        std::fs::write(dir.join(format!("{old}.eep")), b"old eeprom").unwrap();
+        std::fs::write(dir.join(format!("{old}.mpk")), b"old pak 1").unwrap();
+        std::fs::write(dir.join(format!("{old}.p2.mpk")), b"old pak 2").unwrap();
+        std::fs::write(dir.join(format!("{new}.p2.mpk")), b"new pak 2").unwrap();
+        std::fs::write(dir.join(format!("{old}.txt")), b"not a save").unwrap();
+        let log = migrate_saves(&dir, old, new);
+        assert_eq!(log.len(), 3, "{log:?}");
+        assert_eq!(std::fs::read(dir.join(format!("{new}.eep"))).unwrap(), b"old eeprom");
+        assert_eq!(std::fs::read(dir.join(format!("{new}.mpk"))).unwrap(), b"old pak 1");
+        assert!(!dir.join(format!("{old}.eep")).exists() && !dir.join(format!("{old}.mpk")).exists());
+        assert_eq!(std::fs::read(dir.join(format!("{new}.p2.mpk"))).unwrap(), b"new pak 2", "never overwritten");
+        assert_eq!(std::fs::read(dir.join(format!("{old}.p2.mpk"))).unwrap(), b"old pak 2", "the old one is kept");
+        assert!(dir.join(format!("{old}.txt")).exists());
+        // a second run moves nothing more, and the same stem is a no-op
+        assert_eq!(migrate_saves(&dir, old, new).len(), 1);
+        assert!(migrate_saves(&dir, new, new).is_empty());
     }
 
     /// The paks go into the connected controllers once, follow plugs and the setting, and
@@ -873,10 +926,7 @@ pub mod tests {
         assert_eq!(bgr555(0x0000FF), 0x7C00);
         assert_eq!((save_name("eeprom4k"), save_name("none")), ("4 Kbit EEPROM", "no save"));
         assert_eq!((save_kind(SaveType::Sram32k), save_name("flash1m")), ("sram32k".to_string(), "1 Mbit FlashRAM"));
-        assert_eq!(
-            save_path(Path::new("D:/saves"), Path::new("E:/n64/Super Mario 64 (USA).z64")),
-            PathBuf::from("D:/saves/Super Mario 64 (USA).eep")
-        );
+        assert_eq!(save_path(Path::new("D:/saves"), "nsme-635a2bff"), PathBuf::from("D:/saves/nsme-635a2bff.eep"));
     }
 
     #[test]

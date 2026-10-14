@@ -8,9 +8,11 @@
 //! the oldest one the frame queue finished, `runner`), then `pace` sleeps to the next refresh.
 //!
 //! Files: save states and the resume point beside the cartridge (`<stem>.sN.state`, the launcher
-//! contract's names); the cartridge save in `<data dir>/starfruit/saves/<stem>.eep`
-//! (`glue::save_path`) and the Controller Paks beside it (`<stem>.mpk`, `<stem>.p2.mpk` ..
-//! `.p4.mpk`, `glue::cpak_path`), both written on the same clock; screenshots in
+//! contract's names); the cartridge save in `<data dir>/starfruit/saves/<game_id>.eep`
+//! (`glue::save_path`; CORE-ABI v1.5's `game_id`, so the apps' saves are the same files; saves
+//! named for the cartridge file before v1.5 are moved on opening, `glue::migrate_saves`) and the
+//! Controller Paks beside it (`<game_id>.mpk`, `<game_id>.p2.mpk` .. `.p4.mpk`,
+//! `glue::cpak_path`), both written on the same clock; screenshots in
 //! `<pictures>/Starfruit`; the library index, captures and covers in `<cache>/starfruit`.
 
 use crate::audio::AudioOut;
@@ -152,20 +154,30 @@ pub struct Session {
     pub save_written: Option<SystemTime>,
 }
 
+/// Where a session's cartridge save lives.
+pub enum SaveAt {
+    /// The desktop's saves folder: `<game_id>.eep` (v1.5), after moving the files a pre-v1.5
+    /// desktop named for the cartridge file (`glue::migrate_saves`).
+    Folder(PathBuf),
+    /// This exact file (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    File(PathBuf),
+}
+
 impl Session {
     /// Boot `rom` with its cartridge save from `save` (created on the first write), with a frame
     /// queue of `depth` fields (0 or `runner::DEPTH`), on the default hardware (a Rumble Pak,
     /// the Expansion Pak).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(rom: &Path, save: PathBuf, audio_mode: AudioMode, device: Option<&str>, volume: u8, depth: usize) -> Result<Self> {
-        Self::with_hardware(rom, save, audio_mode, device, volume, depth, Hardware::default())
+        Self::with_hardware(rom, SaveAt::File(save), audio_mode, device, volume, depth, Hardware::default())
     }
 
-    /// [`Session::new`] on `hw`. The Controller Paks' files are in `save`'s folder
-    /// (`glue::cpak_path`), loaded before the game runs.
+    /// [`Session::new`] on `hw`, the save at `save`. The Controller Paks' files are beside the
+    /// save, with its stem (`glue::cpak_path`), loaded before the game runs.
     pub fn with_hardware(
         rom: &Path,
-        save: PathBuf,
+        save: SaveAt,
         audio_mode: AudioMode,
         device: Option<&str>,
         volume: u8,
@@ -173,7 +185,20 @@ impl Session {
         hw: Hardware,
     ) -> Result<Self> {
         let mut console = Console::open_with(rom, hw)?;
+        let save = match save {
+            SaveAt::File(p) => p,
+            SaveAt::Folder(dir) => {
+                let id = console.n64.sys.cart.game_id();
+                if let Some(old) = rom.file_stem() {
+                    for line in crate::glue::migrate_saves(&dir, &old.to_string_lossy(), &id) {
+                        println!("{line}");
+                    }
+                }
+                crate::glue::save_path(&dir, &id)
+            }
+        };
         let saves_dir = save.parent().map(Path::to_path_buf).unwrap_or_default();
+        let stem = save.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "game".into());
         let game = match game_title(rom) {
             t if t.is_empty() => console.code(),
             t => t,
@@ -204,7 +229,7 @@ impl Session {
         }
         let mirror = SaveMirror { data: console.save_data(), dirty: false };
         let paks = std::array::from_fn(|port| {
-            let saves = SaveManager::new(crate::glue::cpak_path(&saves_dir, rom, port));
+            let saves = SaveManager::new(crate::glue::cpak_path(&saves_dir, &stem, port));
             match saves.load(&mut CpakRam { c: &mut console, port }) {
                 Ok(true) => println!("controller pak {}: {}", port + 1, saves.path().display()),
                 Ok(false) => {}
@@ -831,7 +856,7 @@ impl App {
     /// Boot `rom` and switch to the game window. `offer_resume`: a plain start (not one that
     /// loads a slot straight away) picks up where the last session quit, per Settings › Resume.
     pub fn start_game(&mut self, rom: &Path, offer_resume: bool) -> Result<()> {
-        let save = crate::glue::save_path(&self.saves_dir, rom);
+        let save = SaveAt::Folder(self.saves_dir.clone());
         let depth = if self.settings.frame_queue { DEPTH } else { 0 };
         let hw = Hardware { pak: self.settings.pak.pak(), expansion_pak: self.settings.expansion_pak };
         let mut s =
@@ -1536,6 +1561,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The desktop's saves folder (v1.5): a save and a Controller Pak named for the cartridge
+    /// file move to the `game_id` stem when the game opens, and are the session's files.
+    #[test]
+    fn the_saves_folder_moves_old_saves_to_the_game_id() {
+        let dir = temp_dir("stem");
+        let rom = hello_in(&dir, "Hello Stem.z64");
+        let saves = dir.join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("Hello Stem.eep"), vec![0x5A; 2048]).unwrap();
+        std::fs::write(saves.join("Hello Stem.mpk"), vec![0x33; 32 << 10]).unwrap();
+        let hw = Hardware { pak: starfruit_core::pak::Pak::Controller, ..Hardware::default() };
+        let mut s = Session::with_hardware(&rom, SaveAt::Folder(saves.clone()), AudioMode::Off, None, 10, 0, hw).unwrap();
+        let id = "n64-2db94bd5470db650"; // hello.z64's game_id
+        assert_eq!(s.saves.path(), saves.join(format!("{id}.eep")));
+        assert_eq!(s.paks[0].saves.path(), saves.join(format!("{id}.mpk")));
+        assert!(!saves.join("Hello Stem.eep").exists() && !saves.join("Hello Stem.mpk").exists());
+        assert_eq!(s.runner.with(|c| c.n64.sys.save[100]), 0x5A, "the moved save is loaded");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn rom_in(tag: &str) -> (PathBuf, PathBuf) {
         let dir = temp_dir(&format!("app-{tag}"));
         let rom = hello_in(&dir, "Hello (World).z64");
@@ -1736,7 +1782,7 @@ mod tests {
             let hw = Hardware { pak: Pak::Controller, expansion_pak: true };
             let open = || {
                 let save = dir.join("saves").join("Paks (World).eep");
-                Session::with_hardware(&rom, save, AudioMode::Off, None, 10, depth, hw).unwrap()
+                Session::with_hardware(&rom, SaveAt::File(save), AudioMode::Off, None, 10, depth, hw).unwrap()
             };
             let mut s = open();
             s.set_controllers(Controllers { connected: 0b0010, ..Controllers::default() });
@@ -1790,8 +1836,16 @@ mod tests {
         play(&mut big, 3);
         big.set_paused(true);
         big.save_slot(3).unwrap();
-        let mut small =
-            Session::with_hardware(&rom, save(), AudioMode::Off, None, 10, 0, Hardware { pak: Pak::Rumble, expansion_pak: false }).unwrap();
+        let mut small = Session::with_hardware(
+            &rom,
+            SaveAt::File(save()),
+            AudioMode::Off,
+            None,
+            10,
+            0,
+            Hardware { pak: Pak::Rumble, expansion_pak: false },
+        )
+        .unwrap();
         assert_eq!(small.runner.with(|c| c.n64.sys.rdram.mem.len()), 4 << 20);
         let e = small.load_slot(3).unwrap_err();
         assert!(e.to_string().contains("Expansion Pak"), "{e}");

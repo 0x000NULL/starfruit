@@ -178,6 +178,29 @@ impl Cart {
         }
     }
 
+    /// What saves are keyed on, on every platform (CORE-ABI v1.5 `fb_starfruit_game_id`, the
+    /// desktop's save stem), from the normalized image, so every byte order gives the same key:
+    /// - all four game-code bytes ASCII letters or digits: the code in lower case and CRC1,
+    ///   "nsme-635a2bff" (ROM revisions differ in CRC1, so each has its own saves);
+    /// - else (homebrew, blank or odd codes) "n64-" and both CRC words;
+    /// - else, both CRC words zero too (libdragon leaves them blank, so every such ROM would share
+    ///   one key): "n64-" and the FNV-1a 64 of the whole image.
+    ///
+    /// ASCII [a-z0-9-], 20 or 21 bytes.
+    pub fn game_id(&self) -> String {
+        let h = &self.header;
+        let code = [h.category, h.unique[0], h.unique[1], h.destination];
+        if code.iter().all(u8::is_ascii_alphanumeric) {
+            let code: String = code.iter().map(|b| b.to_ascii_lowercase() as char).collect();
+            format!("{code}-{:08x}", h.check_code >> 32)
+        } else if h.check_code != 0 {
+            format!("n64-{:016x}", h.check_code)
+        } else {
+            let fnv = self.rom.iter().fold(0xcbf2_9ce4_8422_2325u64, |x, &b| (x ^ b as u64).wrapping_mul(0x100_0000_01b3));
+            format!("n64-{fnv:016x}")
+        }
+    }
+
     /// Loads an image in any byte order.
     pub fn new(mut rom: Vec<u8>) -> Result<Cart, CartError> {
         if rom.len() < BOOT_SIZE {
@@ -314,6 +337,30 @@ mod tests {
             assert_eq!(cart.order, order);
             assert_eq!(cart.rom, z64);
         }
+    }
+
+    /// v1.5's `game_id`: code and CRC1 for a proper game code, "n64-" and both CRCs otherwise,
+    /// the image's FNV-1a 64 when the CRCs are blank too; the same from every byte order.
+    #[test]
+    fn game_id_is_the_code_and_crc() {
+        let z64 = image();
+        assert_eq!(Cart::new(z64.clone()).unwrap().game_id(), "nsfe-01234567");
+        let n64: Vec<u8> = z64.chunks(4).flat_map(|c| [c[3], c[2], c[1], c[0]]).collect();
+        assert_eq!(Cart::new(n64).unwrap().game_id(), "nsfe-01234567");
+        let mut blank = image();
+        blank[0x3B..0x3F].copy_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(Cart::new(blank.clone()).unwrap().game_id(), "n64-0123456789abcdef");
+        let mut odd = image();
+        odd[0x3C] = b' ';
+        assert_eq!(Cart::new(odd).unwrap().game_id(), "n64-0123456789abcdef");
+        // blank CRCs: the image's hash, which tells two such ROMs apart
+        blank[0x10..0x18].fill(0);
+        let a = Cart::new(blank.clone()).unwrap().game_id();
+        blank[0x1000] ^= 1;
+        let b = Cart::new(blank.clone()).unwrap().game_id();
+        assert!(a.starts_with("n64-") && a.len() == 20 && a != b, "{a} {b}");
+        let v64: Vec<u8> = blank.chunks(2).flat_map(|c| [c[1], c[0]]).collect();
+        assert_eq!(Cart::new(v64).unwrap().game_id(), b);
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! Starfruit's C ABI for the Fruit Basket mobile apps: `fb_starfruit_*`, as specified by
-//! fruit-basket-ios `docs/CORE-ABI.md`: all of v1.0 and v1.1, and of v1.3 the 4:3 flag, input bits
+//! fruit-basket-ios `docs/CORE-ABI.md`: all of v1.0 and v1.1, of v1.3 the 4:3 flag, input bits
 //! 12-16, `set_pad`, `set_axes`, `pad_analog`, `rumble` and the `card_*` calls (each controller's
-//! Controller Pak). Nothing of v1.2 (one screen, no touch, no lid) or v1.4 (a cartridge is one
-//! file). How each call maps onto the N64, and the additions proposed for v1.5, are in
-//! `docs/ffi-v1.5-draft.md`. This crate is an rlib; each app's one native library links it.
+//! Controller Pak), and all of v1.5 (the C buttons on bits 17-20, `set_pak`, `set_expansion`,
+//! `game_id`). Nothing of v1.2 (one screen, no touch, no lid) or v1.4 (a cartridge is one file).
+//! How each call maps onto the N64 is `docs/ffi-v1.5.md` (frozen 2026-10-14). This crate is an rlib; each app's one native library links it.
 //! Never add frontend dependencies here: it must build for aarch64-apple-ios(-sim) and
 //! aarch64-linux-android.
 //!
@@ -39,8 +39,9 @@ use starfruit_core::savedb::SaveType;
 use starfruit_core::system::CPU_HZ;
 
 pub const ABI_VERSION: u32 = 1;
-/// The minor CORE-ABI version Starfruit implements: v1.3's pieces (docs/ffi-v1.5-draft.md).
-pub const ABI_MINOR: u32 = 3;
+/// The minor CORE-ABI version: the newest revision whose calls Starfruit carries (v1.5,
+/// docs/ffi-v1.5.md; Durian's precedent).
+pub const ABI_MINOR: u32 = 5;
 /// The core's version string, for the apps' about screens.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// What `fb_starfruit_audio_read` produces.
@@ -125,10 +126,10 @@ pub enum FbPadKind {
     PadDualshock = 2,
 }
 
-/// A CORE-ABI mask bit (by position: B = south, Y = west) and the N64 button it drives (joybus
-/// order: A B Z START UP DOWN LEFT RIGHT from bit 15, two unused bits, L R C-Up C-Down C-Left
-/// C-Right).
-const MASK_TO_PAD: [(u32, u16); 10] = [
+/// A CORE-ABI mask bit (by position: B = south, Y = west; v1.5's C buttons on 17-20) and the N64
+/// button it drives (joybus order: A B Z START UP DOWN LEFT RIGHT from bit 15, two unused bits, L R
+/// C-Up C-Down C-Left C-Right).
+const MASK_TO_PAD: [(u32, u16); 14] = [
     (1, 1 << 15),  // B (south): A
     (11, 1 << 14), // Y (west): B
     (12, 1 << 13), // L2: Z
@@ -139,6 +140,10 @@ const MASK_TO_PAD: [(u32, u16); 10] = [
     (4, 1 << 8),   // Right
     (9, 1 << 5),   // L
     (8, 1 << 4),   // R
+    (17, 1 << 3),  // C-Up
+    (18, 1 << 2),  // C-Down
+    (19, 1 << 1),  // C-Left
+    (20, 1 << 0),  // C-Right
 ];
 const C_UP: u16 = 1 << 3;
 const C_DOWN: u16 = 1 << 2;
@@ -149,7 +154,8 @@ const C_THRESHOLD: i32 = 16_384;
 /// The controller's stick reaches about +-80 counts.
 const STICK_RANGE: i32 = 80;
 
-/// The controller's buttons for a CORE-ABI mask and the right stick (RX, RY: C buttons).
+/// The controller's buttons for a CORE-ABI mask and the right stick (RX, RY: C buttons, OR'd with
+/// mask bits 17-20).
 pub fn pad_buttons(mask: u32, rx: i16, ry: i16) -> u16 {
     let mut b = MASK_TO_PAD.iter().filter(|(bit, _)| mask & (1 << bit) != 0).fold(0, |p, &(_, pad)| p | pad);
     let (rx, ry) = (rx as i32, ry as i32);
@@ -228,6 +234,8 @@ pub struct FbCore {
     /// The cartridge image, for reset, and its FNV-1a 64.
     rom: Vec<u8>,
     rom_hash: u64,
+    /// v1.5's `game_id`, from the header.
+    game_id: String,
     tv: u8,
     /// RGBA8888, allocated once at 640 x 576; the frame at `frame` size, tightly packed.
     rgba: Vec<u8>,
@@ -245,17 +253,22 @@ pub struct FbCore {
     masks: [u32; PORTS],
     axes: [[i16; 4]; PORTS],
     kinds: [FbPadKind; PORTS],
+    /// v1.5's power-on setting: the Expansion Pak at the next power-on (create's, until the first
+    /// frame, then `reset`'s).
+    expansion: bool,
 }
 
 impl FbCore {
     fn new(rom: Vec<u8>) -> Option<FbCore> {
         let cart = Cart::new(rom.clone()).ok()?;
         let tv = starfruit_core::boot::tv_type(&cart) as u8;
+        let game_id = cart.game_id();
         let n64 = N64::new(cart, true);
         let mut core = FbCore {
             n64,
             poisoned: Cell::new(false),
             rom_hash: fnv1a(&rom),
+            game_id,
             rom,
             tv,
             rgba: vec![0; MAX_FRAME_BYTES],
@@ -270,7 +283,14 @@ impl FbCore {
             masks: [0; PORTS],
             axes: [[0; 4]; PORTS],
             kinds: [FbPadKind::PadDualshock, FbPadKind::PadNone, FbPadKind::PadNone, FbPadKind::PadNone],
+            expansion: true,
         };
+        // v1.5 (b): every controller's Controller Pak exists, plugged in or not.
+        for p in core.n64.sys.ports.iter_mut() {
+            if p.cpak.len() != CPAK_SIZE {
+                p.cpak = vec![0; CPAK_SIZE];
+            }
+        }
         core.apply_host_inputs();
         core.convert_frame();
         Some(core)
@@ -290,7 +310,8 @@ impl FbCore {
     }
 
     /// The identity a state records: the FNV-1a 64 of the whole cartridge image (homebrew can
-    /// share header CRC words and an empty game code), its size, and the RDRAM size.
+    /// share header CRC words and an empty game code), its size, and the RDRAM size (which a load
+    /// does not require to match: v1.5).
     fn identity(&self) -> [u8; 16] {
         let mut id = [0u8; 16];
         id[..8].copy_from_slice(&self.rom_hash.to_le_bytes());
@@ -299,20 +320,27 @@ impl FbCore {
         id
     }
 
-    /// Power cycle with the same cartridge: the save chip, the paks and the host inputs stay.
-    fn reset(&mut self) {
-        let Ok(cart) = Cart::new(self.rom.clone()) else { return };
-        let expansion = self.n64.sys.rdram.mem.len() > 4 << 20;
+    /// A powered-on machine with this cartridge and RDRAM size, holding copies of the live save
+    /// chip and ports (paks re-inserted, so they read as new).
+    fn fresh(&self, expansion: bool) -> Option<N64> {
+        let cart = Cart::new(self.rom.clone()).ok()?;
         let mut fresh = N64::new(cart, expansion);
-        let old = &mut self.n64.sys;
+        let old = &self.n64.sys;
         fresh.sys.save_type = old.save_type;
-        fresh.sys.save = std::mem::take(&mut old.save);
+        fresh.sys.save = old.save.clone();
         fresh.sys.save_probed = old.save_probed;
-        fresh.sys.ports = std::mem::take(&mut old.ports);
+        fresh.sys.ports = old.ports.clone();
         for p in fresh.sys.ports.iter_mut() {
             let pak = p.pak;
             p.insert(pak);
         }
+        Some(fresh)
+    }
+
+    /// Power cycle with the same cartridge: the save chip, the paks and the host inputs stay; the
+    /// Expansion Pak setting takes effect.
+    fn reset(&mut self) {
+        let Some(fresh) = self.fresh(self.expansion) else { return };
         self.n64 = fresh;
         self.restart_sound();
         self.apply_host_inputs();
@@ -337,9 +365,19 @@ impl FbCore {
 
     fn load_state(&mut self, data: &[u8]) -> FbStatus {
         let want = self.identity();
-        let Some(machine) = parse_state(data, &want) else { return FbStatus::ErrState };
-        // N64::load_state keeps the save chip, the ports and their paks as they are.
-        if self.n64.load_state(machine).is_err() {
+        let Some((rdram, machine)) = parse_state(data, &want) else { return FbStatus::ErrState };
+        // v1.5: a state of the other RDRAM size runs at its own size until the next reset. That
+        // machine replaces this one only once the state has loaded, so a bad state changes nothing.
+        if rdram as usize != self.n64.sys.rdram.mem.len() {
+            let Some(mut other) = self.fresh(rdram > 4 << 20) else { return FbStatus::ErrState };
+            if other.sys.rdram.mem.len() != rdram as usize || other.load_state(machine).is_err() {
+                return FbStatus::ErrState;
+            }
+            // As N64::load_state does: the ports and paks stay exactly as they are (no swap).
+            other.sys.ports = std::mem::take(&mut self.n64.sys.ports);
+            self.n64 = other;
+        } else if self.n64.load_state(machine).is_err() {
+            // N64::load_state keeps the save chip, the ports and their paks as they are.
             return FbStatus::ErrState;
         }
         self.restart_sound();
@@ -403,13 +441,13 @@ impl FbCore {
         }
     }
 
-    /// The Controller Pak in controller `slot`, if there is one.
+    /// Controller `slot`'s Controller Pak, plugged in or not (v1.5 (b)).
     fn cpak(&self, slot: u32) -> Option<&[u8]> {
         let p = self.n64.sys.ports.get(slot as usize)?;
-        (p.pak == Pak::Controller && p.cpak.len() == CPAK_SIZE).then_some(&p.cpak[..])
+        (p.cpak.len() == CPAK_SIZE).then_some(&p.cpak[..])
     }
 
-    /// `sram_write`: restores the save chip (docs/ffi-v1.5-draft.md: Pear's rules (a) and (b)).
+    /// `sram_write`: restores the save chip (docs/ffi-v1.5.md: Pear's rules (a) and (b)).
     fn sram_write(&mut self, data: &[u8]) -> FbStatus {
         let sys = &mut self.n64.sys;
         if sys.save_type == SaveType::Unknown {
@@ -431,11 +469,16 @@ impl FbCore {
     }
 }
 
-/// Splits a state into its machine bytes, if its magic, version and identity match.
-fn parse_state<'a>(data: &'a [u8], want: &[u8; 16]) -> Option<&'a [u8]> {
+/// Splits a state into its RDRAM size and machine bytes, if its magic, version and cartridge
+/// match and the RDRAM size is 4 or 8 MiB.
+fn parse_state<'a>(data: &'a [u8], want: &[u8; 16]) -> Option<(u32, &'a [u8])> {
     let (head, machine) = (data.len() >= 24).then(|| data.split_at(24))?;
-    let ok = head[..4] == STATE_MAGIC && u32::from_le_bytes(head[4..8].try_into().ok()?) == STATE_VERSION && head[8..24] == want[..];
-    ok.then_some(machine)
+    let rdram = u32::from_le_bytes(head[20..24].try_into().ok()?);
+    let ok = head[..4] == STATE_MAGIC
+        && u32::from_le_bytes(head[4..8].try_into().ok()?) == STATE_VERSION
+        && head[8..20] == want[..12]
+        && (rdram == 4 << 20 || rdram == 8 << 20);
+    ok.then_some((rdram, machine))
 }
 
 /// The machine behind a core, for this crate's tests (not part of the C ABI).
@@ -518,7 +561,7 @@ pub extern "C" fn fb_starfruit_abi_version() -> u32 {
     ABI_VERSION
 }
 
-/// v1.1+: 3.
+/// v1.1+: 5 (v1.5).
 #[unsafe(no_mangle)]
 pub extern "C" fn fb_starfruit_abi_minor() -> u32 {
     ABI_MINOR
@@ -629,8 +672,8 @@ pub unsafe extern "C" fn fb_starfruit_audio_read(core: *mut FbCore, out: *mut i1
     }
 }
 
-/// Ports 0-3, by position: B (south) = A, Y (west) = B, L2 (bit 12) = Z, Start, the D-pad, L, R.
-/// Other bits are ignored. A host input: kept across reset and state load.
+/// Ports 0-3, by position: B (south) = A, Y (west) = B, L2 (bit 12) = Z, Start, the D-pad, L, R;
+/// v1.5: bits 17-20 C-Up, C-Down, C-Left, C-Right (OR'd with RX/RY). Other bits are ignored. A host input: kept across reset and state load.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_starfruit_set_input(core: *mut FbCore, port: u32, mask: u32) {
     if port as usize >= PORTS {
@@ -702,13 +745,15 @@ pub unsafe extern "C" fn fb_starfruit_rumble(core: *const FbCore, port: u32, out
     unsafe { std::slice::from_raw_parts_mut(out, 2).copy_from_slice(&v) };
 }
 
-/// v1.3. 32768 while controller `slot` (0-3) holds a Controller Pak, else 0.
+/// v1.3. 32768 for controller `slot` (0-3): v1.5 (b), its Controller Pak plugged in or not. 0 for
+/// another slot.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_starfruit_card_size(core: *const FbCore, slot: u32) -> usize {
     unsafe { with_ref(core, 0, |c| c.cpak(slot).map_or(0, <[u8]>::len)) }
 }
 
-/// v1.3. Copies the Controller Pak in `slot` (up to `cap` bytes) and clears its dirty flag.
+/// v1.3. Copies controller `slot`'s Controller Pak (up to `cap` bytes; plugged in or not) and
+/// clears its dirty flag.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_starfruit_card_read(core: *const FbCore, slot: u32, out: *mut u8, cap: usize) -> usize {
     if out.is_null() || cap == 0 {
@@ -725,9 +770,9 @@ pub unsafe extern "C" fn fb_starfruit_card_read(core: *const FbCore, slot: u32, 
     }
 }
 
-/// v1.3. Replaces the Controller Pak's contents in `slot` with exactly 32768 bytes (`FB_ERR_SAVE`
-/// otherwise; `FB_ERR_SAVE` too when the slot holds no Controller Pak). After the first frame the
-/// game sees it as a newly inserted pak.
+/// v1.3. Replaces controller `slot`'s Controller Pak contents with exactly 32768 bytes
+/// (`FB_ERR_SAVE` otherwise), plugged in or not (v1.5 (b)). When it is plugged in after the first
+/// frame, the game sees it as a newly inserted pak.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_starfruit_card_write(core: *mut FbCore, slot: u32, data: *const u8, len: usize) -> FbStatus {
     let dead = unsafe { dead_status(core) };
@@ -744,7 +789,7 @@ pub unsafe extern "C" fn fb_starfruit_card_write(core: *mut FbCore, slot: u32, d
             let port = &mut c.n64.sys.ports[slot as usize];
             port.cpak.copy_from_slice(data);
             port.cpak_dirty = false;
-            if ran {
+            if ran && port.pak == Pak::Controller {
                 port.insert(Pak::Controller);
             }
             c.card_dirty[slot as usize].set(false);
@@ -762,8 +807,9 @@ pub unsafe extern "C" fn fb_starfruit_card_dirty(core: *const FbCore, slot: u32)
     unsafe { with_ref(core, false, |c| c.card_dirty[slot as usize].get()) }
 }
 
-/// v1.3. Puts a Controller Pak into controller `slot` (the game sees a new pak; blank unless the
-/// slot had one before) or takes it out. A host input: kept across reset and state load.
+/// v1.3. Puts a Controller Pak into controller `slot` (the game sees a new pak, holding what
+/// `card_write` or the game left in it) or takes it out: v1.5 (a), `false` over a Rumble Pak does
+/// nothing. A host input: kept across reset and state load.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_starfruit_card_insert(core: *mut FbCore, slot: u32, inserted: bool) {
     if slot as usize >= PORTS {
@@ -841,8 +887,9 @@ pub unsafe extern "C" fn fb_starfruit_state_save(core: *mut FbCore, out: *mut *m
     }
 }
 
-/// See `fb_starfruit_state_save`. A state from another game, another version or another RDRAM
-/// size, or garbage, is `FB_ERR_STATE` and changes nothing. The save chip and the paks stay; the
+/// See `fb_starfruit_state_save`. A state from another game or another version, or garbage, is
+/// `FB_ERR_STATE` and changes nothing; one of the other RDRAM size runs at its own size until the
+/// next reset (v1.5). The save chip and the paks stay; the
 /// host inputs are re-applied.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_starfruit_state_load(core: *mut FbCore, data: *const u8, len: usize) -> FbStatus {
@@ -851,6 +898,63 @@ pub unsafe extern "C" fn fb_starfruit_state_load(core: *mut FbCore, data: *const
         return unsafe { bad_arg(core) };
     };
     unsafe { with_mut(core, dead, |c| c.load_state(data)) }
+}
+
+/// v1.5. The pak in controller `port`: 0 none, 1 Controller Pak, 2 Rumble Pak (one at a time). A
+/// change reads to the game as a pak swap. A host input; default none. A port above 3 or another
+/// kind does nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_starfruit_set_pak(core: *mut FbCore, port: u32, kind: u32) {
+    let pak = match kind {
+        0 => Pak::None,
+        1 => Pak::Controller,
+        2 => Pak::Rumble,
+        _ => return,
+    };
+    if port as usize >= PORTS {
+        return;
+    }
+    unsafe {
+        with_mut(core, (), |c| {
+            let p = &mut c.n64.sys.ports[port as usize];
+            if p.pak != pak {
+                p.insert(pak);
+            }
+        })
+    }
+}
+
+/// v1.5. The Expansion Pak (8 MiB RDRAM; default on), a power-on setting: before the first
+/// `run_frame` it applies at once, after that at the next reset. It survives `reset` and
+/// `state_load`; a loaded state runs at its own RDRAM size until the next reset.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_starfruit_set_expansion(core: *mut FbCore, on: bool) -> FbStatus {
+    let dead = unsafe { dead_status(core) };
+    unsafe {
+        with_mut(core, dead, |c| {
+            c.expansion = on;
+            if !c.ran && (c.n64.sys.rdram.mem.len() > 4 << 20) != on {
+                c.reset();
+            }
+            FbStatus::Ok
+        })
+    }
+}
+
+/// v1.5. What the apps key saves and states on: the desktop's save stem (docs/ffi-v1.5.md part 2
+/// item 4, `Header::game_id`), ASCII [a-z0-9-], at most 32 bytes. snprintf style: returns the full
+/// length whatever `cap`, writes at most `cap - 1` bytes and a NUL when `cap > 0`; 0 for a NULL or
+/// poisoned core.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_starfruit_game_id(core: *const FbCore, out: *mut std::ffi::c_char, cap: usize) -> usize {
+    let id = unsafe { with_ref(core, String::new(), |c| c.game_id.clone()) };
+    if !out.is_null() && cap > 0 {
+        let n = id.len().min(cap - 1);
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.cast::<u8>(), cap) };
+        dst[..n].copy_from_slice(&id.as_bytes()[..n]);
+        dst[n] = 0;
+    }
+    id.len()
 }
 
 #[unsafe(no_mangle)]
@@ -892,7 +996,14 @@ mod tests {
         assert_eq!(pad_buttons(1 << 12, 0, 0), 1 << 13, "L2: Z");
         assert_eq!(pad_buttons(1 << 3 | 1 << 8 | 1 << 9, 0, 0), 1 << 12 | 1 << 4 | 1 << 5);
         assert_eq!(pad_buttons(1 << 4 | 1 << 5 | 1 << 6 | 1 << 7, 0, 0), 0x0F00);
-        assert_eq!(pad_buttons(1 << 0 | 1 << 2 | 1 << 10 | 0xF_E000, 0, 0), 0, "A, Select, X and bits 13+ do nothing");
+        assert_eq!(pad_buttons(1 << 0 | 1 << 2 | 1 << 10 | 0x1_E000 | 0xFFE0_0000, 0, 0), 0, "A, Select, X, bits 13-16 and 21+ do nothing");
+        // v1.5: the C buttons on bits 17-20, OR'd with the right stick
+        assert_eq!(pad_buttons(1 << 17, 0, 0), C_UP);
+        assert_eq!(pad_buttons(1 << 18, 0, 0), C_DOWN);
+        assert_eq!(pad_buttons(1 << 19, 0, 0), C_LEFT);
+        assert_eq!(pad_buttons(1 << 20, 0, 0), C_RIGHT);
+        assert_eq!(pad_buttons(1 << 17, 20_000, 0), C_UP | C_RIGHT, "either one presses");
+        assert_eq!(pad_buttons(1 << 20, 20_000, 0), C_RIGHT);
         // the right stick: C buttons past half
         assert_eq!(pad_buttons(0, 20_000, 0), C_RIGHT);
         assert_eq!(pad_buttons(0, -20_000, 20_000), C_LEFT | C_DOWN);

@@ -337,12 +337,12 @@ its row ignored (the type forced to the probe) and recording what the probe fixe
 ## Saves and paks (M5)
 
 - **SRAM** (Ocarina of Time): 32 KiB at 0800_0000h, mirrored every 32 KiB, read and written by PI
-  DMA or word I/O. The file is `<stem>.sra`.
+  DMA or word I/O. The file is `<game_id>.sra`.
 - **FlashRAM** (Paper Mario): one Matsushita MN63F8MPN, byte addressed (silicon ID 1111_8001h
   0032_00F1h). n64brew lists several chips; this one has no double-write quirks, and the
   Macronix ones are word addressed. Erase and program finish at once: the first status read
   after one shows WSM_READY with the OK bit. On the MN63F8MPN, writes to the page buffer only
-  clear bits, and any write in Status mode clears the OK bits. The file is `<stem>.fla`.
+  clear bits, and any write in Status mode clears the OK bits. The file is `<game_id>.fla`.
 - **Ports:** controller 1 is plugged in at power-on, 2-4 are not (no device on the joybus).
 - **The Controller Pak** is an OEM pak, one bank: 8000h and above read zero and ignore writes.
   A blank pak is all zeroes, so a game sees it unformatted.
@@ -350,6 +350,13 @@ its row ignored (the type forced to the probe) and recording what the probe fixe
   C000h. `N64::rumble(port)` reports it.
 - A pak plugged in reads as status 3 on the next Info and is not accessible until then; a pak
   that is absent, or an address whose checksum is wrong, answers zeroes and a complemented CRC.
+- **The save stem** (CORE-ABI v1.5, `Cart::game_id`, the same on the desktop and in the apps):
+  `<game code>-<CRC1>`, e.g. `nsme-635a2bff`; homebrew `n64-<CRC1><CRC2>`, or `n64-<FNV-1a 64 of
+  the image>` when the CRC words are blank (libdragon). ROM revisions differ in CRC1, so each
+  revision has its own saves (Ocarina of Time Rev 2 and Rev 0 do not share one), and a rebuilt
+  homebrew ROM starts a new save: both expected and accepted. The desktop named saves for the
+  cartridge file before v1.5 and moves them on opening (`glue::migrate_saves`; an existing
+  new-stem file is never overwritten).
 
 ## Exit titles
 

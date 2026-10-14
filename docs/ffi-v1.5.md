@@ -91,7 +91,14 @@ All additive. No v1.0-v1.4 signature, layout or meaning changes.
    - When all four game-code bytes are ASCII letters or digits:
      `<game code, lower case>-<CRC1, 8 lower-case hex>`, e.g. "nsme-635a2bff" (21 bytes).
    - Otherwise (homebrew, blank or odd codes): `n64-<CRC1, 8 hex><CRC2, 8 hex>` (20 bytes).
-   - The pinned values: `hello.z64` → (in `tests/abi.rs`, reported with the implementing commit).
+   - **Clarified at implementation, 2026-10-14:** when the CRC words are both zero
+     as well (libdragon leaves them blank, so every such ROM would share one key):
+     `n64-<FNV-1a 64 of the whole big-endian image, 16 hex>` (20 bytes). A rebuilt homebrew ROM
+     therefore gets a new id, and so a new save: accepted.
+   - The pinned values: `hello.z64` → `n64-2db94bd5470db650` (`tests/abi.rs`); `audiotest.z64`
+     → `n64-c7aa04c2136a900e`; Super Mario 64 (USA) → `nsme-635a2bff`.
+   - ROM revisions differ in CRC1, so each revision has its own saves (Ocarina of Time Rev 2 and
+     Rev 0 do not share one): expected, and accepted.
    - **The desktop migration:** the desktop used `<rom file stem>` until v1.5. On opening a
      cartridge, each save or Controller Pak file under the old stem is renamed to the new one
      when the new name does not exist yet (if it does, the old file is left untouched and
