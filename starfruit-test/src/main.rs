@@ -21,6 +21,9 @@ struct Args {
     /// Write the final picture as a PNG.
     #[arg(long)]
     png: Option<PathBuf>,
+    /// Write the VI's TV picture (`N64::vi_output`) as a PNG and print its hash.
+    #[arg(long, value_name = "PNG")]
+    vi: Option<PathBuf>,
     /// Expected frame hash (16 hex digits); a mismatch exits 1.
     #[arg(long)]
     expect: Option<String>,
@@ -127,6 +130,11 @@ fn run() -> Result<bool> {
     }
     if let Some(p) = &args.png {
         starfruit_test::write_png(&frame, p)?;
+    }
+    if let Some(p) = &args.vi {
+        let tv = n64.vi_output();
+        println!("vi {}x{} {:016x}", tv.width, tv.height, starfruit_test::frame_hash(&tv));
+        starfruit_test::write_png(&tv, p)?;
     }
     if let Some(e) = &args.expect {
         let Ok(want) = u64::from_str_radix(e, 16) else { bail!("--expect wants 16 hex digits") };

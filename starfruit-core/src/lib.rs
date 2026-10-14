@@ -14,6 +14,7 @@ pub mod rdram;
 pub mod rsp;
 pub mod savedb;
 pub mod system;
+pub mod vi;
 
 /// serde for byte arrays longer than serde's 32 (save states).
 #[cfg(feature = "savestate")]
@@ -302,5 +303,12 @@ impl N64 {
             }
         }
         Frame { width: w, height: h, rgba }
+    }
+
+    /// The VI's picture as a TV shows it: the framebuffer placed and scaled by the VI's
+    /// registers in the standard's visible area, 640 pixels wide (`vi::output`). `frame` is the
+    /// framebuffer window itself, which the goldens use.
+    pub fn vi_output(&self) -> Frame {
+        vi::output(&self.sys)
     }
 }

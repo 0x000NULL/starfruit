@@ -10,13 +10,16 @@ use starfruit_test::{open, tests_dir};
 /// Failing tests allowed, by name prefix, with the reason.
 const EXCLUDED: &[(&str, &str)] = &[
     // M7.
-    ("cache: ", "VR4300 caches are not modelled (the brief: cache ops as needed): M7"),
-    ("data cache: ", "VR4300 caches are not modelled: M7"),
-    ("icache: ", "VR4300 caches are not modelled: M7"),
-    ("CACHE ", "VR4300 caches are not modelled: M7"),
-    ("DCACHE: ", "VR4300 caches are not modelled: M7"),
-    ("ICACHE: ", "VR4300 caches are not modelled: M7"),
-    ("rdram-regs: Read more", "RDRAM register readback as the real boot leaves it: M7"),
+    ("cache: ", "VR4300 caches: a deliberate gap (docs/COMPAT.md; a tag check on every access of the mobile engine, no title needs it)"),
+    ("data cache: ", "VR4300 caches: a deliberate gap (docs/COMPAT.md)"),
+    ("icache: ", "VR4300 caches: a deliberate gap (docs/COMPAT.md)"),
+    ("CACHE ", "VR4300 caches: a deliberate gap (docs/COMPAT.md)"),
+    ("DCACHE: ", "VR4300 caches: a deliberate gap (docs/COMPAT.md)"),
+    ("ICACHE: ", "VR4300 caches: a deliberate gap (docs/COMPAT.md)"),
+    (
+        "rdram-regs: Read more",
+        "RDRAM register readback as the real boot leaves it, in a layout nobody has explained (the suite says so too)",
+    ),
 ];
 
 /// Fields to allow; the run reports its summary after about 140.

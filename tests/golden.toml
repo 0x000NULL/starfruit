@@ -177,3 +177,14 @@
 "play@3700" = "d9053cd9fbd5c8c9"
 "play@3760" = "13c49380f8b02089"
 "play@3780" = "79a95f614c956f40"
+
+# M7: the VI's TV picture (starfruit-test/tests/vi.rs, N64::vi_output): "<run>-<name>@<field>",
+# reviewed from a contact sheet, 2026-10-14. The imagesize edits accumulate
+# through tests/input/imagesize.toml; each picture prints the live H_VIDEO/V_VIDEO.
+[vi]
+"hello-start@60" = "79c470bff6ba1d65"
+"imagesize-start@90" = "2f94735300c23e01"
+"imagesize-hstart@300" = "d677959d7fbece8a"
+"imagesize-vend@480" = "04e01b52846fc0b4"
+"imagesize-vstart@620" = "0fc65c59d2806004"
+"imagesize-hend@840" = "c8469fefaa1e4f5a"

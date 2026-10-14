@@ -1,0 +1,33 @@
+# rasky's n64-vi-imagesize: each press moves one VI window edge by one step (D-pad: H/V_START,
+# C buttons: H/V_END). The picture keeps its X/Y_SCALE, so the window crops or extends it.
+# H_START +40 (the picture moves right, cropped at H_END)
+[[step]]
+at = 100
+buttons = ["RIGHT"]
+frames = 2
+every = 4
+until = 260
+
+# V_END -30 half-lines (15 lines cut at the bottom)
+[[step]]
+at = 320
+buttons = ["C_UP"]
+frames = 2
+every = 4
+until = 440
+
+# V_START -20 half-lines (the picture starts 10 lines into the top overscan)
+[[step]]
+at = 500
+buttons = ["UP"]
+frames = 2
+every = 4
+until = 580
+
+# H_END +40 (past the visible area's right edge)
+[[step]]
+at = 640
+buttons = ["C_RIGHT"]
+frames = 2
+every = 4
+until = 800

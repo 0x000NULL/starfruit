@@ -1,0 +1,104 @@
+//! The VI's picture as a TV shows it (M7): the framebuffer placed by H_VIDEO/V_VIDEO inside the
+//! visible area and sampled through X/Y_SCALE and X/Y_OFFSET (n64brew "Video Interface").
+//!
+//! The canvas is the visible area of the standard: 640 screen pixels from n64brew's typical
+//! H_START to H_END (NTSC 108-748, PAL and MPAL 128-768) by the typical V_START-V_END half-lines
+//! (NTSC 25h-1FFh, PAL 5Fh-239h), one row per line: 237 rows. A picture that starts later, ends
+//! sooner or is shifted shows black around it; what falls outside the canvas is overscan and is
+//! not shown. With SERRATE (interlace) the canvas has 474 rows and the current field is shown on
+//! both rows of its line pair (no state is kept between fields).
+//!
+//! Sampling: screen pixel `sx` of the picture reads framebuffer x = X_OFFSET + (sx - H_START) *
+//! X_SCALE in 2.10 fixed point, and line `l` reads y = Y_OFFSET + l * Y_SCALE. AA_MODE
+//! REPLICATE takes the pixel at the integer part; the other modes interpolate the four
+//! neighbours by the fraction's top 5 bits. Not modelled yet: the AA filter on partial coverage,
+//! divot, dedither, gamma and its dither, the few blank pixels after H_START, and the X_SCALE
+//! errata (docs/COMPAT.md).
+
+use crate::Frame;
+use crate::system::{System, vi_reg};
+
+/// The visible area: (first screen pixel, first half-line, last half-line) of a standard.
+fn canvas(sys: &System) -> (u32, u32, u32) {
+    // 625-line standards count more half-lines per field than NTSC's 525.
+    if sys.vi.regs[vi_reg::V_SYNC] & 0x3FF > 0x220 { (128, 0x5F, 0x239) } else { (108, 0x25, 0x1FF) }
+}
+
+/// Canvas width in screen pixels.
+pub const WIDTH: u32 = 640;
+
+/// The TV picture of the current field, RGBA.
+pub fn output(sys: &System) -> Frame {
+    let r = &sys.vi.regs;
+    let ctrl = r[vi_reg::CTRL];
+    let kind = ctrl & 3;
+    let interlace = ctrl & (1 << 6) != 0;
+    let (hs0, vs0, vs1) = canvas(sys);
+    let lines = (vs1 - vs0) / 2;
+    let rows = if interlace { lines * 2 } else { lines };
+    let mut rgba = vec![0u8; (WIDTH * rows * 4) as usize];
+    for px in rgba.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    let stride = r[vi_reg::WIDTH] & 0xFFF;
+    let (h0, h1) = ((r[vi_reg::H_VIDEO] >> 16) & 0x3FF, r[vi_reg::H_VIDEO] & 0x3FF);
+    let (v0, v1) = ((r[vi_reg::V_VIDEO] >> 16) & 0x3FF, r[vi_reg::V_VIDEO] & 0x3FF);
+    if kind < 2 || stride == 0 || h1 <= h0 || v1 <= v0 {
+        return Frame { width: WIDTH, height: rows, rgba };
+    }
+    let xs = r[vi_reg::X_SCALE] & 0xFFF;
+    let x_off = (r[vi_reg::X_SCALE] >> 16) & 0xFFF;
+    let ys = r[vi_reg::Y_SCALE] & 0xFFF;
+    let y_off = (r[vi_reg::Y_SCALE] >> 16) & 0x3FF;
+    let origin = r[vi_reg::ORIGIN] & 0xFF_FFFF;
+    let bpp = if kind == 2 { 2 } else { 4 };
+    let replicate = (ctrl >> 8) & 3 == 3;
+    // The picture's lines; the RDP worker may still be drawing into the framebuffer.
+    let pic_lines = (v1 - v0) / 2;
+    let fb_rows = (y_off + pic_lines * ys) / 1024 + 2;
+    sys.rdp.wait_range(origin, origin + fb_rows * stride * bpp);
+    let mem = &sys.rdram.mem;
+    let texel = |x: u32, y: u32| -> [u32; 3] {
+        let a = (origin + (y * stride + x) * bpp) as usize;
+        if bpp == 2 {
+            let p = mem.get(a..a + 2).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]) as u32);
+            let c5 = |v: u32| (v & 31) << 3 | (v & 31) >> 2;
+            [c5(p >> 11), c5(p >> 6), c5(p >> 1)]
+        } else {
+            mem.get(a..a + 3).map_or([0; 3], |b| [b[0] as u32, b[1] as u32, b[2] as u32])
+        }
+    };
+    for line in 0..lines {
+        let half = vs0 + 2 * line;
+        if half < v0 || half >= v1 {
+            continue;
+        }
+        let fy = y_off + ((half - v0) / 2) * ys;
+        let (y, ty) = (fy >> 10, (fy >> 5) & 31);
+        for px in 0..WIDTH {
+            let sx = hs0 + px;
+            if sx < h0 || sx >= h1 {
+                continue;
+            }
+            let fx = x_off + (sx - h0) * xs;
+            let (x, tx) = (fx >> 10, (fx >> 5) & 31);
+            let c = if replicate {
+                texel(x, y)
+            } else {
+                let (a, b, c, d) = (texel(x, y), texel(x + 1, y), texel(x, y + 1), texel(x + 1, y + 1));
+                let mut out = [0; 3];
+                for i in 0..3 {
+                    let top = a[i] * (32 - tx) + b[i] * tx;
+                    let bottom = c[i] * (32 - tx) + d[i] * tx;
+                    out[i] = (top * (32 - ty) + bottom * ty) >> 10;
+                }
+                out
+            };
+            for row in if interlace { 2 * line..2 * line + 2 } else { line..line + 1 } {
+                let o = ((row * WIDTH + px) * 4) as usize;
+                rgba[o..o + 3].copy_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8]);
+            }
+        }
+    }
+    Frame { width: WIDTH, height: rows, rgba }
+}

@@ -12,7 +12,7 @@ Every test ROM and title Starfruit runs, with its result. CI runs the suite on e
 | Thar0/N64-CPU-Tests (hardware-recorded states, 30 files) | `starfruit-test/tests/thar0.rs` | **pass**: every file byte-exact, `mult` included; `div` compared on its 11 records with valid operands (below) |
 | nemu64-test (built from source @ 9a8b9f7, base set: 4637 checks in 1040 tests) | `starfruit-test/tests/nemu64.rs` | **pass**: runs to its summary in 251 fields; 47 tests fail (46 distinct), every one under a documented exclusion (below), none of them CPU, COP0, TLB or COP1 |
 | `tests/roms/bin/audiotest.z64` (Starfruit's, M4) | `starfruit-test/tests/audio.rs`, `starfruit-frontend` `glue` and `app` tests | **pass**: every sample of its stream in order at 48681812 / 1521 Hz, no drift over 3600 fields, the frontend's stream holds the presenter clock for a simulated hour |
-| n64-vi-imagesize, tex_sampling_rom | `suites.rs` (pins) | fetched; used from M2 (RDP) and M7 (VI) |
+| n64-vi-imagesize, tex_sampling_rom | `suites.rs` (pins), `vi.rs` | **pass**: imagesize's window edits (H/V_START, H/V_END, into the overscan) pinned on the VI's TV picture (M7, below) |
 
 ### Documented exclusions
 
@@ -110,11 +110,28 @@ edges. The silhouette's partial coverage is left for the VI's AA filter (M7).
   states went to version 3 for it.
 - M2: none. Every RSP and RDP test passes, including the FilledTriangle coverage and scissor
   tests and the DPC register tests.
-- M7: the VR4300 instruction and data caches are not modelled (the brief: "the cache ops as
-  needed"; CACHE checks its alignment and privilege and is otherwise a no-op): `cache:`,
-  `data cache:`, `icache:`, `CACHE`, `DCACHE:`, `ICACHE:`. `rdram-regs:
+- **A deliberate gap (2026-10-14):** the VR4300 instruction and data caches are
+  not modelled; CACHE checks its alignment and privilege and is otherwise a no-op, and memory is
+  always coherent. A faithful model puts a tag check on every cached load, store and fetch of
+  the interpreter, which is the mobile engine for good, and no exit title needs it. The 46
+  tests under `cache:`, `data cache:`, `icache:`, `CACHE`, `DCACHE:`, `ICACHE:` are excluded on
+  that basis. A game that needs it (code relying on stale I-cache contents, or DMA without a
+  writeback/invalidate) gets only the case it needs, behind a game-database flag with a note
+  here. `rdram-regs:
   Read more`: the RDRAM registers as the real boot leaves them read back in a layout nobody has
   explained (the suite says so too).
+
+## The VI's TV picture (M7)
+
+`N64::vi_output` (`starfruit-core/src/vi.rs`, gate `starfruit-test/tests/vi.rs`, `[vi]` pins
+reviewed 2026-10-14): the framebuffer placed by H_VIDEO/V_VIDEO in the standard's visible area
+(640 screen pixels from n64brew's typical H_START to H_END; the typical V_VIDEO half-lines as
+237 lines, 474 interlaced) and sampled through X/Y_SCALE and X/Y_OFFSET, nearest in REPLICATE,
+bilinear otherwise. The desktop shows it by default; `frame()` (the framebuffer window) stays
+for the goldens and the FFI. Not modelled yet: the AA filter on partial coverage, divot,
+dedither, gamma and its dither, the few blank pixels after H_START, and the X_SCALE errata
+(REPLICATE 16-bit with X_SCALE <= 200h and H_START < 128; X_SCALE above 800h/E00h). Interlace
+bobs the current field (no weave of the previous one).
 
 ## Known gaps (M1)
 
