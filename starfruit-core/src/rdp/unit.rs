@@ -104,6 +104,9 @@ impl Drop for Worker {
 
 const PAGE: u32 = 12;
 
+/// Items batched before `flush_lazy` sends them (64 KB of command words at most).
+const LAZY_BATCH: usize = 8192;
+
 /// Bytes the draws of one batch may write in one image (grown as its draws reach further).
 #[derive(Clone, Copy)]
 struct Range {
@@ -235,6 +238,19 @@ impl RdpUnit {
         }
         self.batch.push(Item::Word(w));
         id == 0x29
+    }
+
+    /// `flush` once the batch is worth a hand-off. Each send wakes every worker, about a
+    /// microsecond each, and a game ends a command list (`System::dp_run`) a few thousand times a
+    /// field (GoldenEye's Dam ~2.4k): flushed each time, that cost the emulation thread 1.5-2 ms
+    /// a field per worker. What is batched waits until it is big, until an access needs it
+    /// (`guard` and `clear_at` see its marks, and `guard` sends it before waiting), or until the
+    /// emulation stops (`N64::run_frame`, `N64::step`). When the workers draw it changes no
+    /// pixel, only when the emulation thread waits.
+    pub fn flush_lazy(&mut self, mem: &mut [u8]) {
+        if self.batch.len() >= LAZY_BATCH {
+            self.flush(mem);
+        }
     }
 
     /// Sends the words batched since the last call to the worker.

@@ -815,7 +815,7 @@ impl System {
     }
 
     /// Feeds the RDP the command words from CURRENT to END (RDRAM, or DMEM over the XBUS, which
-    /// wraps at 4 KB), unless frozen. All of them at once, at the write that moves END: a command
+    /// wraps at 4 KB), unless frozen, batched for the workers (`RdpUnit::flush_lazy`). All of them at once, at the write that moves END: a command
     /// list in DMEM is copied as it is pushed, so DMEM may change right after (the RSP's slices rely
     /// on it, `rsp` module; `xbus_reads_dmem_at_the_push` in lib.rs).
     fn dp_run(&mut self) {
@@ -838,7 +838,7 @@ impl System {
                 self.raise(intr::DP);
             }
         }
-        self.rdp.flush(&mut self.rdram.mem);
+        self.rdp.flush_lazy(&mut self.rdram.mem);
     }
 
     /// Runs the RDP serially from now on (the reference), or on its worker thread.

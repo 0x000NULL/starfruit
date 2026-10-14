@@ -238,10 +238,12 @@ impl N64 {
             if !self.reference && self.block(limit) {
                 continue;
             }
-            self.step();
+            self.step_one();
         }
-        // A field's end is exact: no RSP steps run ahead of their time.
+        // A field's end is exact: no RSP steps run ahead of their time, and no RDP command waits
+        // unsent (`RdpUnit::flush_lazy`), so `frame`, `vi_output` and `save_state` see it all.
         self.rsp.sync(&mut self.sys);
+        self.sys.rdp.flush(&mut self.sys.rdram.mem);
         self.frames += 1;
     }
 
@@ -406,8 +408,14 @@ impl N64 {
     /// (`block`), it syncs first if the instruction might read what the lead changed or change
     /// what the lead read (`Cpu::may_touch_rsp`). The timed events it may run change nothing a
     /// lead reads (`rsp::local`: the SP's DMA bits are not local while a DMA is in flight).
-    #[inline]
     pub fn step(&mut self) {
+        self.step_one();
+        self.sys.rdp.flush(&mut self.sys.rdram.mem);
+    }
+
+    /// `step` inside `run_frame`, leaving RDP commands batched (`RdpUnit::flush_lazy`).
+    #[inline]
+    fn step_one(&mut self) {
         if self.rsp.ahead > 0 && self.cpu.may_touch_rsp(&self.sys) {
             self.rsp.sync(&mut self.sys);
         }
