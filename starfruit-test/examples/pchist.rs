@@ -19,7 +19,16 @@ fn main() {
     let to: u32 = a[3].parse().unwrap();
     let top: usize = a.get(4).map_or(60, |x| x.parse().unwrap());
     let mut n64 = starfruit_core::N64::new(starfruit_test::open(std::path::Path::new(rom)).unwrap(), true);
+    // INPUT=script.toml: the pad as `starfruit --bench --input` sets it, field by field.
+    let script = std::env::var("INPUT").ok().map(|p| starfruit_test::input::InputScript::load(std::path::Path::new(&p)).unwrap());
+    let feed = |n64: &mut starfruit_core::N64| {
+        if let Some(s) = &script {
+            let (b, st) = s.input(n64.frames as u32).unwrap();
+            n64.set_pad(b, st);
+        }
+    };
     for _ in 0..from {
+        feed(&mut n64);
         n64.run_frame();
     }
     if let Ok(d) = std::env::var("DIS") {
@@ -70,6 +79,7 @@ fn main() {
             let (r0, i0) = (n64.cpu.retired, n64.cpu.idle_retired);
             let t = std::time::Instant::now();
             for _ in from..to {
+                feed(&mut n64);
                 n64.run_frame();
             }
             best = best.min(t.elapsed().as_secs_f64());
@@ -83,6 +93,7 @@ fn main() {
         // The real loop (`run_frame`, idle fast path included): per-field stepped and idle counts.
         for f in from..to {
             let (r0, i0, b0) = (n64.cpu.retired, n64.cpu.idle_retired, n64.cpu.block_retired);
+            feed(&mut n64);
             n64.run_frame();
             println!("field {f}: block {} stepped {} idle {} pc {:08x} sp_status {:08x}", n64.cpu.block_retired - b0, n64.cpu.retired - r0 - (n64.cpu.idle_retired - i0), n64.cpu.idle_retired - i0, n64.cpu.pc as u32, n64.sys.sp.status);
         }
