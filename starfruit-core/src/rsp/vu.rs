@@ -203,7 +203,124 @@ impl Vu {
         }
     }
 
+    /// A COP2 computation. The multiply-accumulates, VADD and VSUB (about 70% of what Ocarina of
+    /// Time's microcode computes) go through whole-array passes that vectorise on SSE2 and NEON
+    /// alike: the products, the accumulate, the clamp, each a straight loop with no branch per
+    /// lane. Everything else, and the reference these are tested against bit for bit, is
+    /// `compute_reference`.
+    #[inline]
     pub fn compute(&mut self, op: u32) {
+        let funct = op & 0x3F;
+        match funct {
+            0x00 | 0x01 | 0x04..=0x09 | 0x0C..=0x0F => self.mac_op(op),
+            0x10 | 0x11 => self.add_sub(op),
+            _ => self.compute_reference(op),
+        }
+    }
+
+    /// VMULF/VMULU/VMACF/VMACU, VMUDL/VMADL, VMUDM/VMADM, VMUDN/VMADN, VMUDH/VMADH.
+    fn mac_op(&mut self, op: u32) {
+        let e = ((op >> 21) & 15) as usize;
+        let vt = ((op >> 16) & 31) as usize;
+        let vs = ((op >> 11) & 31) as usize;
+        let vd = ((op >> 6) & 31) as usize;
+        let funct = op & 0x3F;
+        let s = self.v[vs];
+        let t = broadcast(&self.v[vt], e);
+        let accumulate = funct & 8 != 0;
+        // Each lane's 48-bit addend: bits 47..32 (sign-extended) and 31..0.
+        let mut hi = [0i32; 8];
+        let mut lo = [0u32; 8];
+        match funct & 7 {
+            0 | 1 => {
+                let round = if accumulate { 0 } else { 0x8000 };
+                for i in 0..8 {
+                    let p = s[i] as i16 as i32 * t[i] as i16 as i32;
+                    lo[i] = ((p << 1) as u32).wrapping_add(round);
+                    hi[i] = (p >> 31) + (lo[i] < round) as i32;
+                }
+            }
+            4 => {
+                for i in 0..8 {
+                    lo[i] = (s[i] as u32 * t[i] as u32) >> 16;
+                }
+            }
+            5 => {
+                for i in 0..8 {
+                    let p = s[i] as i16 as i32 * t[i] as i32;
+                    hi[i] = p >> 31;
+                    lo[i] = p as u32;
+                }
+            }
+            6 => {
+                for i in 0..8 {
+                    let p = s[i] as i32 * t[i] as i16 as i32;
+                    hi[i] = p >> 31;
+                    lo[i] = p as u32;
+                }
+            }
+            _ => {
+                for i in 0..8 {
+                    let p = s[i] as i16 as i32 * t[i] as i16 as i32;
+                    hi[i] = p >> 16;
+                    lo[i] = (p << 16) as u32;
+                }
+            }
+        }
+        let (al, ah) = if accumulate { (self.acc_lo, self.acc_hi) } else { ([0; 8], [0; 8]) };
+        let mut l = [0u32; 8];
+        let mut h = [0i32; 8];
+        for i in 0..8 {
+            l[i] = al[i].wrapping_add(lo[i]);
+            h[i] = (ah[i].wrapping_add(hi[i]).wrapping_add((l[i] < al[i]) as i32)) << 16 >> 16;
+        }
+        self.acc_lo = l;
+        self.acc_hi = h;
+        let mut d = [0u16; 8];
+        match funct & 7 {
+            1 => {
+                for i in 0..8 {
+                    d[i] = clamp_u(h[i], l[i]);
+                }
+            }
+            4 | 6 => {
+                for i in 0..8 {
+                    d[i] = clamp_lo(h[i], l[i]);
+                }
+            }
+            _ => {
+                for i in 0..8 {
+                    d[i] = clamp_hi(h[i], l[i]);
+                }
+            }
+        }
+        self.v[vd] = d;
+    }
+
+    /// VADD and VSUB: with VCO's carries, clamped; the sum's low half to the accumulator.
+    fn add_sub(&mut self, op: u32) {
+        let e = ((op >> 21) & 15) as usize;
+        let vt = ((op >> 16) & 31) as usize;
+        let vs = ((op >> 11) & 31) as usize;
+        let vd = ((op >> 6) & 31) as usize;
+        let s = self.v[vs];
+        let t = broadcast(&self.v[vt], e);
+        let sign = if op & 1 == 0 { 1 } else { -1 };
+        let mut d = [0u16; 8];
+        for i in 0..8 {
+            let c = ((self.vco >> i) & 1) as i32;
+            let r = s[i] as i16 as i32 + sign * (t[i] as i16 as i32 + c);
+            d[i] = r.clamp(-32768, 32767) as u16;
+            self.acc_lo[i] = (self.acc_lo[i] & !0xFFFF) | (r as u16) as u32;
+        }
+        self.vco = 0;
+        self.v[vd] = d;
+    }
+
+    /// Every COP2 computation, one lane at a time: the reference `compute`'s fast paths are
+    /// tested against (`fast_compute_matches_the_reference`), and the path for the rest.
+    #[doc(hidden)]
+    pub fn compute_reference(&mut self, op: u32) {
         let e = ((op >> 21) & 15) as usize;
         let vt = ((op >> 16) & 31) as usize;
         let vs = ((op >> 11) & 31) as usize;
@@ -801,4 +918,58 @@ fn rsq(x: i32) -> u32 {
     let idx = (((exp & 1) << 8) | (((a << shift) >> 23) & 0xFF)) as usize;
     let v = (((0x1_0000 | RSQ[idx] as u64) << 14) >> (exp >> 1)) as u32;
     if x < 0 { !v } else { v }
+}
+
+#[cfg(test)]
+mod fast_tests {
+    use super::*;
+
+    /// xorshift64: the same states on every run.
+    fn rng(x: &mut u64) -> u64 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    }
+
+    /// Every funct the fast paths take, every element, from random registers and accumulators
+    /// (edge values mixed in): `compute` leaves the VU bit for bit as `compute_reference` does.
+    #[test]
+    fn fast_compute_matches_the_reference() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let edges = [0u16, 1, 0x7FFF, 0x8000, 0x8001, 0xFFFF, 0x4000, 0xC000];
+        for round in 0..20_000 {
+            let mut vu = Vu::default();
+            for r in 0..32 {
+                for l in 0..8 {
+                    let v = rng(&mut x);
+                    vu.v[r][l] = if v & 3 == 0 { edges[(v >> 8) as usize & 7] } else { (v >> 16) as u16 };
+                }
+            }
+            for l in 0..8 {
+                let v = rng(&mut x);
+                vu.acc_lo[l] = v as u32;
+                // Bits 47..32, sign-extended, edges included.
+                vu.acc_hi[l] = match (v >> 40) & 7 {
+                    0 => 0x7FFF,
+                    1 => -0x8000,
+                    2 => 0,
+                    3 => -1,
+                    _ => (v >> 32) as u16 as i16 as i32,
+                };
+            }
+            vu.vco = rng(&mut x) as u16;
+            for funct in [0x00u32, 0x01, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11] {
+                let r = rng(&mut x) as u32;
+                let op = 0x4A00_0000 | (r & 0x01FF_FFC0) | funct;
+                let (mut a, mut b) = (vu.clone(), vu.clone());
+                a.compute(op);
+                b.compute_reference(op);
+                assert!(
+                    a.v == b.v && a.acc_lo == b.acc_lo && a.acc_hi == b.acc_hi && a.vco == b.vco && a.vcc == b.vcc && a.vce == b.vce,
+                    "round {round}: op {op:08x} differs"
+                );
+            }
+        }
+    }
 }
