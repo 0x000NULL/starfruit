@@ -133,6 +133,9 @@ pub struct Cpu {
     pub fpu: Fpu,
     /// Instructions retired.
     pub retired: u64,
+    /// Of those, the idle loop's accounted for by `skip_idle` (the bench's profile).
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    pub idle_retired: u64,
     #[cfg_attr(feature = "savestate", serde(skip))]
     cur: Cur,
     /// PClocks the instruction now executing stalls the pipeline beyond its one cycle.
@@ -183,6 +186,7 @@ impl Default for Cpu {
             tlb: Tlb::default(),
             fpu: Fpu::default(),
             retired: 0,
+            idle_retired: 0,
             cur: Cur::default(),
             stall: 0,
             fetch_page: FetchPage::default(),
@@ -331,6 +335,7 @@ impl Cpu {
         self.cop0.advance_random(n);
         self.cop0.tick(n as u32);
         self.retired += n;
+        self.idle_retired += n;
         if n & 1 == 0 {
             self.cur = Cur { pc: p.wrapping_add(4), delay: true };
         } else {

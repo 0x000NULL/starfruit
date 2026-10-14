@@ -79,6 +79,10 @@ pub struct Cli {
     /// desktop shows by default (Settings › Picture).
     #[arg(long)]
     pub framebuffer_picture: bool,
+    /// With --bench: write each field's profile as CSV (field, ms, CPU instructions stepped and
+    /// idle-skipped, RSP instructions, RDP worker busy ms, ms waited on the worker).
+    #[arg(long, value_name = "CSV")]
+    pub bench_dump: Option<std::path::PathBuf>,
     /// Bench / headless: run the RDP on the emulation thread (no worker).
     #[arg(long)]
     pub serial: bool,

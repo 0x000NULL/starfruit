@@ -201,6 +201,17 @@ fn bench(cli: &Cli) -> Result<()> {
     let mut frame = picture(&n64);
     // What each field cost, in seconds (the frame-queue simulation).
     let mut costs = Vec::with_capacity(fields as usize);
+    // --bench-dump: each field's profile, from the counters' deltas.
+    let mut dump = String::new();
+    let counters = |n64: &starfruit_core::N64| {
+        let (busy, wait) = n64.sys.rdp.profile();
+        [n64.cpu.retired - n64.cpu.idle_retired, n64.cpu.idle_retired, n64.rsp.retired, busy, wait]
+    };
+    let mut prev = counters(&n64);
+    if cli.bench_dump.is_some() {
+        dump.push_str("field,ms,cpu_stepped,cpu_idle,rsp,rdp_busy_ms,rdp_wait_ms
+");
+    }
     for f in 1..=fields {
         let (buttons, stick) = script.input(f - 1)?;
         n64.set_pad(buttons, stick);
@@ -209,6 +220,21 @@ fn bench(cli: &Cli) -> Result<()> {
         let now = Instant::now();
         let dt = (now - last).as_secs_f64();
         costs.push(dt);
+        if cli.bench_dump.is_some() {
+            let c = counters(&n64);
+            let d: Vec<u64> = c.iter().zip(&prev).map(|(a, b)| a - b).collect();
+            dump.push_str(&format!(
+                "{f},{:.3},{},{},{},{:.3},{:.3}
+",
+                dt * 1000.0,
+                d[0],
+                d[1],
+                d[2],
+                d[3] as f64 / 1e6,
+                d[4] as f64 / 1e6
+            ));
+            prev = c;
+        }
         worst = worst.max(dt);
         if f > 60 {
             worst60 = worst60.max(dt);
@@ -217,6 +243,9 @@ fn bench(cli: &Cli) -> Result<()> {
         last = now;
     }
     let dt = t0.elapsed().as_secs_f64();
+    if let Some(path) = &cli.bench_dump {
+        std::fs::write(path, &dump)?;
+    }
     steady.sort_by(f64::total_cmp);
     let pct = |p: f64| -> f64 {
         if steady.is_empty() {

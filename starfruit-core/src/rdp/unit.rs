@@ -26,7 +26,9 @@
 
 use super::{Image, Modes, Rdp, Scissor, cmd_len, image, rd8};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 use std::thread::JoinHandle;
 
 /// The bytes a load command reads, copied from RDRAM when it arrived.
@@ -60,6 +62,8 @@ unsafe impl Send for Ram {}
 struct Done {
     batches: u64,
     panicked: bool,
+    /// Nanoseconds the worker spent drawing (the bench's profile).
+    busy_ns: u64,
 }
 
 struct Worker {
@@ -110,6 +114,8 @@ pub struct RdpUnit {
     marked: Vec<u32>,
     /// The byte ranges behind the marks, each with the batch whose draws may write it.
     ranges: Vec<Range>,
+    /// Nanoseconds the emulation thread waited on the worker (the bench's profile).
+    wait_ns: AtomicU64,
 }
 
 impl RdpUnit {
@@ -130,7 +136,15 @@ impl RdpUnit {
             marks: vec![false; rdram_size >> PAGE],
             marked: Vec::new(),
             ranges: Vec::new(),
+            wait_ns: AtomicU64::new(0),
         }
+    }
+
+    /// The bench's profile: (nanoseconds the worker spent drawing, nanoseconds the emulation
+    /// thread waited on it), since the worker started.
+    pub fn profile(&self) -> (u64, u64) {
+        let busy = self.worker.as_ref().map_or(0, |w| w.done.0.lock().unwrap().busy_ns);
+        (busy, self.wait_ns.load(Ordering::Relaxed))
     }
 
     /// The RDP's state, once it has finished everything sent to it.
@@ -285,8 +299,12 @@ impl RdpUnit {
         let Some(w) = &self.worker else { return };
         let (lock, cv) = &*w.done;
         let mut d = lock.lock().unwrap();
-        while d.batches < batch && !d.panicked {
-            d = cv.wait(d).unwrap();
+        if d.batches < batch && !d.panicked {
+            let t = Instant::now();
+            while d.batches < batch && !d.panicked {
+                d = cv.wait(d).unwrap();
+            }
+            self.wait_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         assert!(!d.panicked, "the RDP worker panicked");
     }
@@ -389,7 +407,7 @@ impl RdpUnit {
 
 fn spawn(rdp: Arc<Mutex<Rdp>>, ram: Ram) -> Worker {
     let (tx, rx): (Sender<Vec<Item>>, Receiver<Vec<Item>>) = channel();
-    let done = Arc::new((Mutex::new(Done { batches: 0, panicked: false }), Condvar::new()));
+    let done = Arc::new((Mutex::new(Done { batches: 0, panicked: false, busy_ns: 0 }), Condvar::new()));
     let d = done.clone();
     let handle = std::thread::Builder::new()
         .name("starfruit-rdp".into())
@@ -397,6 +415,7 @@ fn spawn(rdp: Arc<Mutex<Rdp>>, ram: Ram) -> Worker {
             let ram = ram;
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 while let Ok(batch) = rx.recv() {
+                    let t = Instant::now();
                     {
                         let mut rdp = rdp.lock().unwrap();
                         // SAFETY: Rdram::mem outlives the worker (the System drops the unit, and
@@ -410,8 +429,13 @@ fn spawn(rdp: Arc<Mutex<Rdp>>, ram: Ram) -> Worker {
                             };
                         }
                     }
+                    let busy = t.elapsed().as_nanos() as u64;
                     let (lock, cv) = &*d;
-                    lock.lock().unwrap().batches += 1;
+                    {
+                        let mut g = lock.lock().unwrap();
+                        g.batches += 1;
+                        g.busy_ns += busy;
+                    }
                     cv.notify_all();
                 }
             }));

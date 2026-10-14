@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The speed bench (the classic five's scripts/bench-m8.sh, for Starfruit's fields): `starfruit
 # --bench` on each exit title, best of two runs. Each row runs from power-on for its pinned
-# number of fields and must end on its pinned frame hash (tests/golden.toml [titles]; the core is
-# deterministic, so the hash is the same on every machine).
+# number of fields and must end on its pinned hash of the TV picture the bench takes each field
+# (`N64::vi_output`, since 98fa5aa; with --framebuffer-picture it is tests/golden.toml [titles]'s
+# framebuffer hash instead). The core is deterministic, so the hash is the same on every machine.
 #
 # The gate is the frame queue (2026-10-13: N64 fields are lumpy, so the app runs emulation
 # up to 2 fields ahead of a 59.94 Hz display), simulated from the measured field costs: field i
@@ -26,8 +27,8 @@ starfruit=target/dist/starfruit
 
 # fields | cartridge | expected hash | what is on screen at the end
 rows=(
-  "600|Super Mario 64 (USA).z64|68f74224bde93178|Super Mario 64: the title (Mario's head)"
-  "1200|Legend of Zelda, The - Ocarina of Time (USA) (Rev 2).z64|c1f0d03b3d90c673|Ocarina of Time: the title"
+  "600|Super Mario 64 (USA).z64|5edc5ded6a47e2ac|Super Mario 64: the title (Mario's head)"
+  "1200|Legend of Zelda, The - Ocarina of Time (USA) (Rev 2).z64|55f24dd70b3fef46|Ocarina of Time: the title"
 )
 
 fail=0
