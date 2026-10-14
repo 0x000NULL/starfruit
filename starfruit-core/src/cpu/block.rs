@@ -9,15 +9,18 @@
 //! the block running ends it after the store.
 //!
 //! The caller gives a budget of PClocks in which nothing outside the CPU happens: no timed event
-//! (`System::next_event`), Count does not reach Compare, the RSP is halted. Within it, the
-//! interrupt line and Cause cannot change except through the CPU, so the per-instruction checks
-//! `step` makes are all false and are made once, at entry. Each instruction runs through
-//! `execute` with the PC fields `step` would set; Random, Count, the retired count and the
-//! machine's time are advanced once at the end by the instructions and PClocks run. The block
-//! stops before any instruction whose effect could depend on the time or change the interrupt
-//! line (COP0, CACHE, LL/SC, a load or store that is not to plain RDRAM, or would fault), which
-//! `step` then runs; and after any exception, a store into the block, or a leave of the
-//! straight line (a taken branch, a skipped delay slot).
+//! (`System::next_event`), Count does not reach Compare. With the RSP halted, the interrupt line
+//! and Cause cannot change except through the CPU, so the per-instruction checks `step` makes
+//! are all false and are made once, at entry. With it running, the caller passes a hook that
+//! runs it after each instruction, as `N64::step` does, with the machine's time ticked per
+//! instruction (so the RSP sees it exact), and stops the block once the RSP changes anything the
+//! CPU could see out of order (`N64::block`). Each instruction runs with the PC fields `step`
+//! would set; Random, Count and the retired count (and with the RSP halted the machine's time)
+//! are advanced once at the end. The block stops before any instruction whose effect could
+//! depend on the time or change the interrupt line or the fetch page (COP0 but MFC0 of other
+//! than Count and Random, LL/SC, LDL and the like, a load or store that is not to plain RDRAM or
+//! would fault), which `step` then runs; and after any exception, a store into the block, or a
+//! leave of the straight line (a taken branch, a skipped delay slot).
 
 use super::{Access, Bus, Cpu, Cur, FetchPage, sext16, sx32};
 
@@ -106,7 +109,7 @@ impl Cpu {
     /// control stays on the fetch page and no fast path's hint is reached (`N64::idle`,
     /// `N64::spin`). Returns the PClocks run, already added to the machine's time; 0 when it ran
     /// nothing (`step` runs the instruction).
-    pub fn run_block<B: Bus>(&mut self, bus: &mut B, budget: u64) -> u64 {
+    pub fn run_block<B: Bus>(&mut self, bus: &mut B, budget: u64, mut hook: Option<&mut dyn FnMut(&mut B, u32) -> bool>) -> u64 {
         let mut f = self.fetch_page;
         if !(self.cached
             && self.cop0.status == f.status
@@ -155,7 +158,7 @@ impl Cpu {
                 sets[set] = build(bus, paddr);
             }
             let before = k;
-            let go_on = self.run_cached(bus, &sets[set], budget, &mut k, &mut spent);
+            let go_on = self.run_cached(bus, &sets[set], budget, &mut k, &mut spent, &mut hook);
             if !go_on || k == before {
                 break;
             }
@@ -166,7 +169,9 @@ impl Cpu {
             self.cop0.tick(spent as u32);
             self.retired += k;
             self.block_retired += k;
-            bus.tick(spent as u32);
+            if hook.is_none() {
+                bus.tick(spent as u32);
+            }
         }
         spent
     }
@@ -176,7 +181,15 @@ impl Cpu {
     /// straight line) rather than stopping (an exception, a store into the block, a word for
     /// `step`, the budget).
     #[inline(always)]
-    fn run_cached<B: Bus>(&mut self, bus: &mut B, b: &Block, budget: u64, k: &mut u64, spent: &mut u64) -> bool {
+    fn run_cached<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        b: &Block,
+        budget: u64,
+        k: &mut u64,
+        spent: &mut u64,
+        hook: &mut Option<&mut dyn FnMut(&mut B, u32) -> bool>,
+    ) -> bool {
         let (pc, paddr) = (self.pc, b.paddr);
         let n = b.n as usize;
         let end = paddr + 4 * n as u32;
@@ -246,16 +259,26 @@ impl Cpu {
             self.pc = self.next_pc;
             self.next_pc = self.pc.wrapping_add(4);
             *k += 1;
+            let cost;
+            let mut stop = false;
             if done || self.simple(op) {
                 // a plain RDRAM access or a simple instruction: one PClock, no stall
-                *spent += 1;
+                cost = 1;
             } else {
                 let raised = self.raised;
                 self.execute(bus, op);
-                *spent += 1 + std::mem::take(&mut self.stall) as u64 + bus.take_stall() as u64;
-                if self.raised != raised {
-                    return false;
+                cost = 1 + std::mem::take(&mut self.stall) + bus.take_stall();
+                stop = self.raised != raised;
+            }
+            *spent += cost as u64;
+            if let Some(h) = hook.as_mut() {
+                bus.tick(cost);
+                if !h(bus, cost) {
+                    stop = true;
                 }
+            }
+            if stop {
+                return false;
             }
             if last {
                 return false;

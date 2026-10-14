@@ -221,7 +221,7 @@ impl N64 {
             if self.cpu.pc == self.cpu.spin_hint && !self.cpu.spin_tried && !self.reference && self.spin(limit) {
                 continue;
             }
-            if !self.reference && self.sys.sp.status & SP_HALTED != 0 && self.block(limit) {
+            if !self.reference && self.block(limit) {
                 continue;
             }
             self.step();
@@ -336,18 +336,31 @@ impl N64 {
         true
     }
 
-    /// The block executor (M8, `cpu::block`): with the RSP halted, a straight line of CPU
-    /// instructions runs in one call, within the PClocks before the next timed event, Count
-    /// reaching Compare and the frame's limit (`next_event` is the soonest of the VI line, the
-    /// PI, SI and SP DMA completions and the AI buffer's end, which with the RSP halted is
-    /// everything outside the CPU that can write RDRAM or change the interrupt line). Returns
-    /// false when it ran nothing.
+    /// The block executor (M8, `cpu::block`): a straight line of CPU instructions runs in one
+    /// call, within the PClocks before the next timed event, Count reaching Compare and the
+    /// frame's limit (`next_event` is the soonest of the VI line, the PI, SI and SP DMA
+    /// completions and the AI buffer's end: with the RSP halted, everything outside the CPU that
+    /// can write RDRAM or change the interrupt line). With the RSP running, it runs after each
+    /// instruction as `step` runs it, and the block stops after any RSP step that changed the
+    /// interrupt line, the next event (an SP DMA's end, say), started an SP DMA (which writes
+    /// RDRAM at once) or moved the DP's command registers (the RDP may write RDRAM): what the CPU
+    /// sees next is then up to `step`. Returns false when it ran nothing.
     fn block(&mut self, limit: u64) -> bool {
         let now = self.sys.cycles;
         let budget = (self.sys.next_event().saturating_sub(now + 1))
             .min(limit.saturating_sub(now))
             .min(self.cpu.cop0.pclocks_before_compare());
-        self.cpu.run_block(&mut self.sys, budget) > 0
+        if self.sys.sp.status & SP_HALTED != 0 {
+            return self.cpu.run_block(&mut self.sys, budget, None) > 0;
+        }
+        let rsp = &mut self.rsp;
+        let mut watch = |sys: &mut System, n: u32| {
+            let seen = |sys: &System| (sys.irq(), sys.next_event(), sys.sp.busy_until, sys.dp.end, sys.dp.current);
+            let before = seen(sys);
+            rsp.run(sys, n);
+            seen(sys) == before
+        };
+        self.cpu.run_block(&mut self.sys, budget, Some(&mut watch)) > 0
     }
 
     /// One CPU instruction, then the RSP for the time it took.
