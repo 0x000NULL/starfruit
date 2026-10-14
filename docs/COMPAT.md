@@ -392,19 +392,27 @@ hands over to the game; nothing renders before the RSP and RDP (M2).
 | Star Fox 64 (USA) (Rev 1) | `nfxe-ba780ba0` | 6101 (6170A4A1h) | EEPROM 4K, Rumble Pak | plays: Corneria, firing and bombs; runs the Rumble Pak |
 | Paper Mario (USA) | `nmqe-65eee53a` | 6103 (0B050EE0h) | FlashRAM | plays the prologue: a new file (FlashRAM written), to the castle party |
 
+**The v1.0 speed gate per title** (2026-10-14): all six exit titles must pass the frame-queue
+gate on the desktop (the development PC). Five must also pass on the A18 Pro and phones. GoldenEye 007 is exempt
+there: it ships on mobile as a title that runs slow in heavy scenes (the Dam's ~1M RSP and
+~0.8M CPU instructions a field, about 1.3x past a desktop core's budget before M8 phase C). It is
+documented as such in the apps' compat lists, not hidden.
+
 **Speed on the desktop** (the development PC, `starfruit --bench N --input tests/input/<script>.toml`, dist,
-one CCD, 29d21f5 (the RSP's slices), 2026-10-14, best of two runs of `scripts/bench-m8.sh`): each
-title over its whole scripted run, the frame-queue gate's numbers (Q = 2 misses, the smallest
-slack).
+one CCD, c9d8955 (phase B: the VU fast paths), 2026-10-14, best of two runs of
+`scripts/bench-m8.sh`, one row per invocation): each title over its whole scripted run, the
+frame-queue gate's numbers (Q = 2 misses, the smallest slack). The development PC is shared with other work
+and Docker. Runs that met a burst of outside load (worst fields of 50-150 ms, on both builds
+alike) were run again; c3189b6 and c9d8955 alternated on Paper Mario show the same p50.
 
 | Title | Run | fps | p99 | Q2 misses / slack | What is heavy |
 |---|---|---|---|---|---|
-| Super Mario 64 | `sm64-play`, 3780 fields | 152.3 | 17.5 ms | 0 / +9.9 ms | |
-| Ocarina of Time | `oot-start`, 16200 | 168.3 | 17.8 ms | 0 / +10.9 ms | |
-| Mario Kart 64 | `mk64-4p`, 2700 | 235.7 | 15.0 ms | 0 / +11.4 ms | |
-| GoldenEye 007 | `ge-dam`, 4380 | 75.1 | 41.6 ms | 1430 | the RSP (open; 65.6 fps and p99 55.6 ms before the slices): ~913k RSP instructions a field in play (near the real RSP's 1.04M), CPU 759k |
-| Star Fox 64 | `sf64-corneria`, 8460 | 136.5 | 17.8 ms | 0 / +4.5 ms | |
-| Paper Mario | `pm-prologue`, 6720 | 185.5 | 15.6 ms | 0 / +10.8 ms | field 695, a scene load (~1.08M CPU and 958k RSP instructions), 1 miss before the slices. Its idle thread is `j self` + NOP, which the idle fast path takes since (PM): 63.4 fps and 4504 misses before |
+| Super Mario 64 | `sm64-play`, 3780 fields | 196.0 | 12.3 ms | 0 / +19.0 ms | |
+| Ocarina of Time | `oot-start`, 16200 | 166.6 | 17.5 ms | 0 / +9.8 ms | |
+| Mario Kart 64 | `mk64-4p`, 2700 | 279.1 | 11.2 ms | 0 / +20.4 ms | |
+| GoldenEye 007 | `ge-dam`, 4380 | 81.0 | 40.7 ms | 1577 | the Dam (open; 75.1 fps at 29d21f5, 65.6 before the slices): a field of ~1.06M RSP and ~0.84M stepped CPU instructions, ~21.9 ms on a quiet core against 16.7 (pchist BENCH, 3200-3240). M8 phase C (the RSP on its own thread) is next |
+| Star Fox 64 | `sf64-corneria`, 8460 | 163.1 | 14.2 ms | 0 / +5.8 ms | |
+| Paper Mario | `pm-prologue`, 6720 | 179.7 | 16.2 ms | 0 / +12.1 ms | field 695, a scene load (~1.08M CPU and 958k RSP instructions), 1 miss before the slices. Its idle thread is `j self` + NOP, which the idle fast path takes since (PM): 63.4 fps and 4504 misses before |
 
 **M5 checkpoints** (`starfruit-test/tests/compat.rs`, `tests/compat.toml`, the scripts in
 `tests/input/`; reviewed from a contact sheet, 2026-10-13, 44 frames). Each
