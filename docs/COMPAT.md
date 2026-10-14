@@ -271,9 +271,10 @@ is pinned woven, and its log of VI_V_CURRENT's field bit must alternate.
 ## Speed paths (M2.5)
 
 None is per game. The **idle fast path** (`N64::idle`) is found by its pattern wherever it is: a
-`beq x,x,-1` (rs = rt) whose delay slot is a NOP, both words in plain RDRAM, entered with no
-branch pending; any game's idle loop of that shape takes it and no address is listed anywhere
-(SM64's libultra idle thread happens to be at 80246DD8h). It is exact: the loop's effects
+`beq x,x,-1` (rs = rt) or a `j` to itself (since M8: Paper Mario's idle thread, 80026054h) whose
+delay slot is a NOP, both words in plain RDRAM, entered with no branch pending; any game's idle
+loop of that shape takes it and no address is listed anywhere (SM64's libultra idle thread
+happens to be at 80246DD8h). It is exact: the loop's effects
 (PC, Random, Count, time) are accounted for without running it, up to just before anything that
 could raise an interrupt. The **fetch-page cache** reuses the last instruction page's
 translation while Status, the ASID and the TLB are unchanged. The **RDP worker thread**
@@ -402,7 +403,7 @@ numbers (Q = 2 misses, the smallest slack).
 | Mario Kart 64 | `mk64-4p`, 2700 | 206.5 | 11.9 ms | 0 / +13.9 ms | |
 | GoldenEye 007 | `ge-dam`, 4380 | 65.6 | 55.6 ms | 1427 | the RSP: ~913k RSP instructions a field in play (near the real RSP's 1.04M), CPU 759k |
 | Star Fox 64 | `sf64-corneria`, 8460 | 130.6 | 16.9 ms | 0 / +1.2 ms | |
-| Paper Mario | `pm-prologue`, 6720 | 63.4 | 31.9 ms | 4504 | its idle thread is `j self` + NOP, which the idle fast path does not know (96% of its instructions); open |
+| Paper Mario | `pm-prologue`, 6720 | 173.1 | 16.0 ms | 1 / -0.2 ms | field 695, a scene load: ~1.08M CPU and 958k RSP instructions. Its idle thread is `j self` + NOP, which the idle fast path takes since (PM): 63.4 fps and 4504 misses before |
 
 **M5 checkpoints** (`starfruit-test/tests/compat.rs`, `tests/compat.toml`, the scripts in
 `tests/input/`; reviewed from a contact sheet, 2026-10-13, 44 frames). Each

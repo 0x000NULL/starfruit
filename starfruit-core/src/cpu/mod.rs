@@ -368,8 +368,10 @@ impl Cpu {
         bus.tick(n);
     }
 
-    /// Whether `pc` starts an idle loop: `beq x,x,-1` with a NOP in its delay slot, both words
-    /// in plain RDRAM on the page the last fetch translated (the branch just ran from there).
+    /// Whether `pc` starts an idle loop: `beq x,x,-1` or `j` to itself (Paper Mario's idle
+    /// thread) with a NOP in its delay slot, both words in plain RDRAM on the page the last
+    /// fetch translated (the branch just ran from there). Either is two instructions of one
+    /// PClock each that change nothing but the PC.
     pub fn idle_loop_at<B: Bus>(&self, bus: &B, pc: u64) -> bool {
         let f = self.fetch_page;
         if !(self.cached
@@ -386,7 +388,10 @@ impl Cpu {
         let Some(w) = bus.ram_bytes(p as u32, 8) else { return false };
         let op = u32::from_be_bytes(w[..4].try_into().unwrap());
         let slot = u32::from_be_bytes(w[4..].try_into().unwrap());
-        p + 8 <= 0x03F0_0000 && op & 0xFC00_FFFF == 0x1000_FFFF && (op >> 21) & 31 == (op >> 16) & 31 && slot == 0
+        let beq_self = op & 0xFC00_FFFF == 0x1000_FFFF && (op >> 21) & 31 == (op >> 16) & 31;
+        // J's target keeps the delay slot's top 4 bits.
+        let j_self = op >> 26 == 0x02 && (pc.wrapping_add(4) & !0x0FFF_FFFF) | ((op as u64 & 0x03FF_FFFF) << 2) == pc;
+        p + 8 <= 0x03F0_0000 && (beq_self || j_self) && slot == 0
     }
 
     /// Whether the instruction at `pc` may be part of a fixed-point loop (`N64::spin`): fetched
@@ -610,6 +615,9 @@ impl Cpu {
                     self.set(reg::RA, self.pc.wrapping_add(4));
                 }
                 let target = (self.pc & !0x0FFF_FFFF) | ((op as u64 & 0x03FF_FFFF) << 2);
+                if target == self.cur.pc && op >> 26 == 0x02 {
+                    self.idle_hint = target;
+                }
                 self.branch(true, target);
             }
             0x04 => {

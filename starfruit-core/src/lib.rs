@@ -611,6 +611,19 @@ mod spin_tests {
         assert!(fast.cpu.block_retired > fast.cpu.retired / 2, "blocks ran {} of {}", fast.cpu.block_retired, fast.cpu.retired);
     }
 
+    /// Paper Mario's idle loop, `j` to itself with a NOP in the slot: the idle fast path takes it
+    /// as it takes `beq x,x,-1`, the handler's interrupts landing exactly where the reference
+    /// takes them.
+    #[test]
+    fn a_jump_to_itself_idles_exactly() {
+        let body = [
+            j(at(4)), // 4: j 4
+            NOP,      // 5
+        ];
+        let (skipped, _) = lockstep(&body, 12);
+        assert!(skipped > 10_000_000, "the idle loop was skipped: {skipped}");
+    }
+
     /// A count down is not a fixed point, and a loop that stores is never looked at, even
     /// though its registers repeat: neither is skipped, and both stay exact.
     #[test]
