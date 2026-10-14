@@ -25,7 +25,7 @@
 # review of the contact sheet (each difference from krom's reference is labelled in
 # docs/COMPAT.md "krom RDP").
 [krom_rdp]
-"AlphaCompare" = "c5154ed03de59dcc"
+"AlphaCompare" = "9644d17a525b6070"
 "AlphaCoverage" = "95c22373e1b63d98"
 "CombinerLongTailConstants" = "9a7d39ddb3dcec80"
 "CombinerOverflow" = "e0f068c4d2ec5d53"

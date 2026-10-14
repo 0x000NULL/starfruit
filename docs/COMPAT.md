@@ -158,6 +158,14 @@ Every ROM's 60-field frame is pinned in `tests/golden.toml` `[krom_rdp]` (gate:
   These sums are computed with our inputs; the ALPHA_CVG_SEL cells match the capture under the
   rule as implemented, with no change to A or B.
 
+**Noise** (`Rdp::noise_at`, M8): the combiner's NOISE input, random color dither and
+dither_alpha take a deterministic stand-in for the hardware's noise, the splitmix64 finaliser
+over (the draw's number, x, y, the use). No hardware sequence is claimed. The noise used to be a
+sequential xorshift advanced on every pixel; it was made stateless so the RDP's rows can be drawn
+in any split (the second worker). Only the noise pattern changed: Star Fox 64's mission@4140 and
+krom AlphaCompare were re-pinned after review. Unit test `noise_has_no_pattern` checks the bit
+balance and the row, column and draw correlations.
+
 **Texture LOD** (raster.rs `lod`, M7; triangles with tex_lod_en):
 
 *Documented:*

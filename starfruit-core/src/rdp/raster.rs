@@ -366,7 +366,7 @@ impl Rdp {
             1 => {
                 let v = self.texel_raw(&tile, a.i0, b.i0, 1);
                 if self.modes.alpha_compare {
-                    let thr = if self.modes.dither_alpha { self.random() & 0xFF } else { self.blend[3] as u32 };
+                    let thr = if self.modes.dither_alpha { self.noise_at(x, y, 4) & 0xFF } else { self.blend[3] as u32 };
                     if v < thr {
                         return;
                     }
@@ -533,7 +533,7 @@ impl Rdp {
         let sel = self.cc[cyc];
         let prim = self.prim.map(i32::from);
         let env = self.env.map(i32::from);
-        let noise = ((self.random() & 7) << 6 | 0x20) as i32;
+        let noise = ((self.noise_at(self.px_at.0, self.px_at.1, cyc as u32) & 7) << 6 | 0x20) as i32;
         // Each selector picks a three-channel input once; then the arithmetic runs over the
         // channels (rather than matching every selector for every channel).
         let rgb = |v: [i32; 4]| [v[0], v[1], v[2]];
@@ -636,6 +636,7 @@ impl Rdp {
         let tile = px.tile;
         let m = self.modes;
         let two = m.cycle == CYCLE_2;
+        self.px_at = (px.x, px.y);
         let tex0 = if need0 { self.sample(tile, px.s, px.t) } else { [0; 4] };
         let tex1 = if need1 { self.sample(tile + 1, px.s, px.t) } else { [0; 4] };
         let next = if need_next { self.sample(tile, px.sn, px.tn) } else { [0; 4] };
@@ -673,7 +674,7 @@ impl Rdp {
         let blend_a =
             if m.alpha_cvg_sel { if m.cvg_x_alpha { (cvg as i32 * 32).min(255) } else { (px.cvg as i32 * 32).min(255) } } else { alpha };
         if m.alpha_compare {
-            let thr = if m.dither_alpha { (self.random() & 0xFF) as i32 } else { self.blend[3] as i32 };
+            let thr = if m.dither_alpha { (self.noise_at(px.x, px.y, 2) & 0xFF) as i32 } else { self.blend[3] as i32 };
             if blend_a < thr {
                 return;
             }
@@ -818,7 +819,7 @@ impl Rdp {
                 let d = match self.modes.rgb_dither {
                     0 => MAGIC[(y & 3) as usize][(x & 3) as usize],
                     1 => BAYER[(y & 3) as usize][(x & 3) as usize],
-                    2 => (self.random() & 7) as i32,
+                    2 => (self.noise_at(x, y, 3) & 7) as i32,
                     _ => -1,
                 };
                 let q = |c: i32| {

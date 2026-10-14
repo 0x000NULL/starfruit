@@ -162,8 +162,11 @@ pub struct Rdp {
     pub tmem: Vec<u8>,
     /// RDRAM's ninth bits, two per 16-bit halfword (coverage under 16-bit pixels, dz under Z).
     pub hidden: Vec<u8>,
-    /// The noise generator's state.
+    /// Draws so far: with the pixel and the use, the seed of the noise (`noise_at`).
     noise: u32,
+    /// The pixel the 1/2-cycle pipeline is on (the combiner's noise input).
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    px_at: (i32, i32),
     /// Debugging, from the environment at power-on: STARFRUIT_RDP_TRACE prints every command,
     /// STARFRUIT_RDP_PIXEL=x,y the pipeline's inputs at that pixel.
     #[cfg_attr(feature = "savestate", serde(skip))]
@@ -199,6 +202,7 @@ impl Rdp {
             tmem: vec![0; 4096],
             hidden: vec![0; rdram_size / 2],
             noise: 1,
+            px_at: (0, 0),
             trace: std::env::var_os("STARFRUIT_RDP_TRACE").is_some(),
             probe: std::env::var("STARFRUIT_RDP_PIXEL").ok().and_then(|v| {
                 let (x, y) = v.split_once(',')?;
@@ -233,8 +237,14 @@ impl Rdp {
         let w = c[0];
         let f = |n: u32, m: u64| ((w >> n) & m) as u32;
         match id {
-            0x08..=0x0F => self.triangle(c, mem),
-            0x24 | 0x25 => self.texture_rectangle(c, id == 0x25, mem),
+            0x08..=0x0F => {
+                self.noise = self.noise.wrapping_add(1);
+                self.triangle(c, mem)
+            }
+            0x24 | 0x25 => {
+                self.noise = self.noise.wrapping_add(1);
+                self.texture_rectangle(c, id == 0x25, mem)
+            }
             0x29 => return true,
             0x2A => {
                 self.key_width[1] = f(44, 0xFFF) as u16;
@@ -296,7 +306,10 @@ impl Rdp {
                 t.mask_s = f(4, 0xF);
                 t.shift_s = f(0, 0xF);
             }
-            0x36 => self.fill_rectangle(w, mem),
+            0x36 => {
+                self.noise = self.noise.wrapping_add(1);
+                self.fill_rectangle(w, mem)
+            }
             0x37 => self.fill = w as u32,
             0x38 => self.fog = (w as u32).to_be_bytes(),
             0x39 => self.blend = (w as u32).to_be_bytes(),
@@ -321,14 +334,15 @@ impl Rdp {
         false
     }
 
-    /// A 32-bit pseudo-random value for noise and random dither (deterministic: xorshift).
-    pub(crate) fn random(&mut self) -> u32 {
-        let mut x = self.noise;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.noise = x;
-        x
+    /// A pseudo-random value for noise and random dither at pixel (x, y), for one `use` of it
+    /// (0-1 the combiner's cycles, 2 alpha dither, 3 color dither, 4 COPY's alpha dither): a
+    /// hash of the draw's number, the pixel and the use (splitmix64's finaliser). It depends on
+    /// nothing drawn before, so any split of a draw's rows gives the same pixels.
+    pub(crate) fn noise_at(&self, x: i32, y: i32, use_: u32) -> u32 {
+        let mut z = (self.noise as u64) << 32 | ((y as u64) & 0xFFF) << 20 | ((x as u64) & 0xFFF) << 8 | use_ as u64;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) as u32
     }
 
     // ---- TMEM loads ----------------------------------------------------------------------------
@@ -522,4 +536,47 @@ impl Src<'_> {
 #[inline]
 pub(crate) fn rd8(mem: &[u8], a: u32) -> u8 {
     mem.get((a & 0xFF_FFFF) as usize).copied().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod noise_tests {
+    use super::*;
+
+    /// The 8-bit noise of every pixel of a 320x240 field, for one use and draw number.
+    fn field(rdp: &mut Rdp, draw: u32, use_: u32) -> Vec<f64> {
+        rdp.noise = draw;
+        (0..240).flat_map(|y| (0..320).map(move |x| (x, y))).map(|(x, y)| (rdp.noise_at(x, y, use_) & 0xFF) as f64).collect()
+    }
+
+    fn correlation(a: &[f64], b: &[f64]) -> f64 {
+        let n = a.len() as f64;
+        let (ma, mb) = (a.iter().sum::<f64>() / n, b.iter().sum::<f64>() / n);
+        let cov: f64 = a.iter().zip(b).map(|(x, y)| (x - ma) * (y - mb)).sum();
+        let va: f64 = a.iter().map(|x| (x - ma) * (x - ma)).sum();
+        let vb: f64 = b.iter().map(|y| (y - mb) * (y - mb)).sum();
+        cov / (va * vb).sqrt()
+    }
+
+    /// No band, column or frame pattern in the noise (dithered fills would show it): every low
+    /// bit is set about half the time, and a pixel's noise does not predict the next row's, the
+    /// next column's or the next draw's at the same pixel.
+    #[test]
+    fn noise_has_no_pattern() {
+        let mut rdp = Rdp::new(1 << 20);
+        for use_ in 0..5 {
+            let a = field(&mut rdp, 1000, use_);
+            let b = field(&mut rdp, 1001, use_);
+            for bit in 0..8 {
+                let ones = a.iter().filter(|v| (**v as u32 >> bit) & 1 != 0).count() as f64 / a.len() as f64;
+                assert!((ones - 0.5).abs() < 0.01, "use {use_} bit {bit}: {ones}");
+            }
+            let rows = correlation(&a[..320 * 239], &a[320..]);
+            let cols: (Vec<f64>, Vec<f64>) = (0..240).flat_map(|y| (0..319).map(move |x| (y * 320 + x, y * 320 + x + 1))).map(|(i, j)| (a[i], a[j])).unzip();
+            let cols = correlation(&cols.0, &cols.1);
+            let frames = correlation(&a, &b);
+            for (what, r) in [("row", rows), ("column", cols), ("draw", frames)] {
+                assert!(r.abs() < 0.02, "use {use_}: {what} correlation {r}");
+            }
+        }
+    }
 }
