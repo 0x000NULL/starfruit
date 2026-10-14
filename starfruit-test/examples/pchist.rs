@@ -2,6 +2,8 @@
 //! 0..from normally, then steps fields from..to one instruction at a time, counting each PC and
 //! each load's address (kseg0/kseg1 only), and prints the per-field counts, the top PCs with
 //! their disassembly and the top load addresses. Diagnostic only (M8's idle-detection survey).
+//! REAL=1 runs the window as `run_frame` does, per-field counts (and, built with the feature
+//! `rsp-hist`, the RSP's operations); BENCH=n times it; STATE=file caches the machine at `from`.
 
 use starfruit_core::cpu::disasm::disasm;
 use starfruit_core::cpu::{Bus, Size};
@@ -27,9 +29,20 @@ fn main() {
             n64.set_pad(b, st);
         }
     };
-    for _ in 0..from {
-        feed(&mut n64);
-        n64.run_frame();
+    // STATE=file: the machine at `from`, loaded from the file when it exists, else run to and
+    // saved there (a long window's lead-in once).
+    let cached = std::env::var("STATE").ok().and_then(|p| std::fs::read(&p).ok().map(|s| (p, s)));
+    if let Some((p, s)) = &cached {
+        n64.load_state(s).unwrap();
+        assert_eq!(n64.frames, from as u64, "{p} holds another field");
+    } else {
+        for _ in 0..from {
+            feed(&mut n64);
+            n64.run_frame();
+        }
+        if let Ok(p) = std::env::var("STATE") {
+            std::fs::write(p, n64.save_state()).unwrap();
+        }
     }
     if let Ok(d) = std::env::var("DIS") {
         // DIS=lo-hi,lo-hi: disassemble kseg0 ranges after `from` fields.
@@ -91,6 +104,9 @@ fn main() {
     }
     if std::env::var_os("REAL").is_some() {
         // The real loop (`run_frame`, idle fast path included): per-field stepped and idle counts.
+        // With the feature `rsp-hist`, the RSP's operations over the window too.
+        #[cfg(feature = "rsp-hist")]
+        starfruit_core::rsp::hist::ON.store(true, std::sync::atomic::Ordering::Relaxed);
         for f in from..to {
             let (r0, i0, b0) = (n64.cpu.retired, n64.cpu.idle_retired, n64.cpu.block_retired);
             let (s0, l0) = (n64.rsp.retired, n64.rsp.lead_stats);
@@ -109,6 +125,15 @@ fn main() {
                 n64.cpu.pc as u32,
                 n64.sys.sp.status
             );
+        }
+        #[cfg(feature = "rsp-hist")]
+        {
+            let v = starfruit_core::rsp::hist::take();
+            let total: u64 = v.iter().map(|x| x.0).sum();
+            println!("\n{total} RSP instructions:");
+            for (n, name) in v {
+                println!("{name:12} {n:>11} {:6.2}%", n as f64 * 100.0 / total as f64);
+            }
         }
         return;
     }

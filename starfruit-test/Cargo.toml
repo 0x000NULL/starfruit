@@ -23,3 +23,6 @@ png = "0.18"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
+
+[features]
+rsp-hist = ["starfruit-core/rsp-hist"]

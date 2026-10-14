@@ -25,6 +25,62 @@ pub mod vu;
 use crate::system::{SP_HALTED, System};
 use vu::Vu;
 
+/// Diagnostic (feature `rsp-hist`): every RSP instruction stepped, counted by operation, the
+/// vector computes by funct and LWC2/SWC2 by kind (pchist REAL=1). Replays count again.
+#[cfg(feature = "rsp-hist")]
+pub mod hist {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+    pub static ON: AtomicBool = AtomicBool::new(false);
+    static COUNT: [AtomicU64; 160] = [const { AtomicU64::new(0) }; 160];
+
+    #[inline]
+    pub(super) fn count(op: u32, k: super::K) {
+        use super::K;
+        if ON.load(Relaxed) {
+            let i = match k {
+                K::Vector => 64 + (op & 63) as usize,
+                K::Lwc2 | K::Swc2 => 128 + (k == K::Swc2) as usize * 16 + ((op >> 11) & 15) as usize,
+                k => k as usize,
+            };
+            COUNT[i].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// `K`'s operations in order.
+    const SCALAR: [&str; 49] = [
+        "NOP", "SLL", "SRL", "SRA", "SLLV", "SRLV", "SRAV", "JR", "JALR", "BREAK", "ADDU", "SUBU", "AND", "OR", "XOR",
+        "NOR", "SLT", "SLTU", "BLTZ", "BGEZ", "BLTZAL", "BGEZAL", "J", "JAL", "BEQ", "BNE", "BLEZ", "BGTZ", "ADDIU",
+        "SLTI", "SLTIU", "ANDI", "ORI", "XORI", "LUI", "MFC0", "MTC0", "COP2 move", "COP2 vector", "LB", "LH", "LW",
+        "LBU", "LHU", "SB", "SH", "SW", "LWC2", "SWC2",
+    ];
+    const VU: [&str; 64] = [
+        "VMULF", "VMULU", "VRNDP", "VMULQ", "VMUDL", "VMUDM", "VMUDN", "VMUDH", "VMACF", "VMACU", "VRNDN", "VMACQ", "VMADL",
+        "VMADM", "VMADN", "VMADH", "VADD", "VSUB", "V12", "VABS", "VADDC", "VSUBC", "V16", "V17", "V18", "V19", "V1A",
+        "V1B", "V1C", "VSAR", "V1E", "V1F", "VLT", "VEQ", "VNE", "VGE", "VCL", "VCH", "VCR", "VMRG", "VAND", "VNAND",
+        "VOR", "VNOR", "VXOR", "VNXOR", "V2E", "V2F", "VRCP", "VRCPL", "VRCPH", "VMOV", "VRSQ", "VRSQL", "VRSQH",
+        "VNOP", "V38", "V39", "V3A", "V3B", "V3C", "V3D", "V3E", "VNULL",
+    ];
+
+    /// The counts, largest first: (count, name).
+    pub fn take() -> Vec<(u64, String)> {
+        let mut v: Vec<(u64, String)> = (0..160)
+            .map(|i| {
+                let name = match i {
+                    0..64 => SCALAR.get(i).unwrap_or(&"?").to_string(),
+                    64..128 => VU[i - 64].to_string(),
+                    128..144 => format!("LWC2.{}", i - 128),
+                    _ => format!("SWC2.{}", i - 144),
+                };
+                (COUNT[i].swap(0, Relaxed), name)
+            })
+            .filter(|x| x.0 > 0)
+            .collect();
+        v.sort_by(|a, b| b.0.cmp(&a.0));
+        v
+    }
+}
+
 /// DMEM is the first 4 KB of `System::sp.mem`, IMEM the second.
 const IMEM: usize = 0x1000;
 
@@ -331,24 +387,56 @@ impl Rsp {
         if !sys.sp.imem_clean {
             self.predecode(sys);
         }
-        loop {
-            // Instruction `ahead + 1` is paid for once the debt reaches 3 (ahead + 1), 2 a cycle.
-            let due = (3 * (self.ahead + 1) - self.debt).div_ceil(2);
-            if due > budget {
-                return u64::MAX;
+        // Instruction `ahead + 1` is paid for once the debt reaches 3 (ahead + 1), 2 a cycle, so
+        // it is due in ceil((3 (ahead + 1) - debt) / 2) cycles, and within the budget while
+        // 3 (ahead + 1) <= debt + 2 budget.
+        let due = |ahead: u64, debt: u64| (3 * (ahead + 1) - debt).div_ceil(2);
+        let last = self.debt.saturating_add(budget.saturating_mul(2)) / 3;
+        if last <= self.ahead {
+            return u64::MAX;
+        }
+        let n = self.run_local(sys, last - self.ahead);
+        let stopped = n < last - self.ahead;
+        self.ahead += n;
+        self.since += n;
+        self.lead_stats[1] += n;
+        if stopped { due(self.ahead, self.debt) } else { u64::MAX }
+    }
+
+    /// `run_ahead`'s loop (direct dispatch): up to `max` steps while each is `local`, checking
+    /// only COP0 and BREAK (everything else is), the PC in a register and IMEM clean throughout
+    /// (a local step writes only DMEM). Checkpoints before the first when no lead is open.
+    /// Returns the steps executed.
+    #[inline]
+    fn run_local(&mut self, sys: &mut System, max: u64) -> u64 {
+        let mut pc = sys.sp.pc & 0xFFC;
+        let mut i = 0;
+        while i < max {
+            let (op, k) = self.code[(pc >> 2) as usize];
+            if matches!(k, K::Mfc0 | K::Mtc0 | K::Break) {
+                let due = (3 * (self.ahead + i + 1) - self.debt).div_ceil(2);
+                if !local(sys, op, k, sys.cycles + due) {
+                    break;
+                }
             }
-            let (op, k) = self.code[(sys.sp.pc >> 2 & 0x3FF) as usize];
-            if !local(sys, op, k, sys.cycles + due) {
-                return due;
-            }
-            if self.ahead == 0 {
+            if i == 0 && self.ahead == 0 {
                 self.checkpoint(sys);
             }
-            self.step(sys);
-            self.ahead += 1;
-            self.since += 1;
-            self.lead_stats[1] += 1;
+            let next = match self.branch.take() {
+                Some(t) => t,
+                None => (pc + 4) & 0xFFC,
+            };
+            sys.sp.pc = next;
+            #[cfg(feature = "rsp-hist")]
+            hist::count(op, k);
+            self.execute(sys, op, k, pc);
+            self.r[0] = 0;
+            pc = next;
+            i += 1;
         }
+        debug_assert!(sys.sp.imem_clean, "a local step wrote IMEM");
+        self.retired += i;
+        i
     }
 
     /// Back to the state at the time paid for: the checkpoint, then only the steps due by now.
@@ -455,6 +543,8 @@ impl Rsp {
             None => (pc + 4) & 0xFFC,
         };
         sys.sp.pc = next;
+        #[cfg(feature = "rsp-hist")]
+        hist::count(op, k);
         self.execute(sys, op, k, pc);
         self.r[0] = 0;
         self.retired += 1;
