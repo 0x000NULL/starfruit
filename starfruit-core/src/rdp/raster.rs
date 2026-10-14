@@ -667,6 +667,8 @@ impl Rdp {
         let edge = cvg < 8;
         let blend_on = m.force_blend || (m.aa && edge && near);
         let mut rgb = [color[0], color[1], color[2]];
+        // The last cycle's M input: what color_on_cvg writes without a coverage overflow.
+        let mut m_in = rgb;
         let cycles = if two { 2 } else { 1 };
         for cyc in 0..cycles {
             let b = m.blend[cyc];
@@ -694,6 +696,9 @@ impl Rdp {
                 _ => 0,
             };
             let last = cyc + 1 == cycles;
+            if last {
+                m_in = mm;
+            }
             if !last || blend_on {
                 let div = !m.force_blend && last && aw + bw > 0;
                 for ch in 0..3 {
@@ -714,8 +719,10 @@ impl Rdp {
             2 => 7,
             _ => mem_cvg,
         };
+        // n64brew: without an overflow color_on_cvg writes the blender's M input verbatim
+        // (krom's AlphaCoverage: memory where M is memory, the pixel where M is the pixel).
         if m.color_on_cvg && !overflow {
-            rgb = mem_c;
+            rgb = m_in;
         }
         self.write_color(mem, img.addr, i, px.x, px.y, rgb, new_cvg);
         if m.z_update {

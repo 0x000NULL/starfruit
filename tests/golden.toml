@@ -26,7 +26,7 @@
 # docs/COMPAT.md "krom RDP").
 [krom_rdp]
 "AlphaCompare" = "c5154ed03de59dcc"
-"AlphaCoverage" = "d587a9643b9834d1"
+"AlphaCoverage" = "ddf9e91a6b5408f1"
 "CombinerLongTailConstants" = "9a7d39ddb3dcec80"
 "CombinerOverflow" = "e0f068c4d2ec5d53"
 "CopyTextureRectangle16BPPRGBA16B320X240" = "f3ae81de5a8ff32c"

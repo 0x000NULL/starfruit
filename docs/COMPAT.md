@@ -118,7 +118,34 @@ Every ROM's 60-field frame is pinned in `tests/golden.toml` `[krom_rdp]` (gate:
 
   Starfruit draws the same squares in the same order with exact 5-bit expansions, and its TV
   picture of the 160-wide framebuffer lines up. Pinned as our output.
-- **other / M7**: AlphaCoverage (coverage corner cases).
+- **AlphaCoverage** (M7): a matrix of four quarters (FORCE_BLEND × ANTIALIAS) × four blender
+  rows × eight combinations of CVG_X_ALPHA, COLOR_ON_CVG and ALPHA_CVG_SEL.
+
+  *Documented and implemented (n64brew Set Other Modes):* without a coverage overflow,
+  color_on_cvg writes the blender's M input verbatim ("otherwise write the 2B input"). Before,
+  it wrote memory. The capture confirms it in the cells it predicts: in the COLOR_ON_CVG
+  columns the tile is drawn where M is the pixel (rows 1 and 3) and the background is kept
+  where M is memory (rows 2 and 4). The plain quarter now matches apart from fill-rect dither.
+  The AA quarter matches apart from a darker outline on the bilinear rectangle in the
+  COLOR_ON_CVG | CVG_X_ALPHA cells. Pinned as our output.
+
+  *Fitted, unverified, not implemented: the blender's overflow without the divide.*
+  FORCE_BLEND, rows where B is memory coverage (B_M2B_0_1). The capture shows hardware-only
+  arithmetic: an emulator would clamp, and the hardware visibly doesn't. Sums are
+  (P·A + M·B) / 32 with A = 31 and B = (memory coverage + 1) · 4 = 32 unless noted, before any
+  clamp:
+  - row 3 (M = pixel), red texel: 255 · (31 + 32) / 32 = 502 → 214 (D6h)
+  - row 4 (M = memory), red over the left fill: 247 + 132 = 379 → 90 (5Ah)
+  - row 4, red over the background: 247 + 74 = 321 → 33 (21h)
+  - row 4, ALPHA_CVG_SEL, white over the left fill: R and B 255 + 132 = 387 → 99 (63h);
+    G 255 + 33 = 288 → 255
+  - row 3, ALPHA_CVG_SEL, white: 255 → 231 (E7h), which fits only if A + B = 65
+  - row 3, a bilinear edge texel: R overflows to 66 (42h) while G (247) is unchanged
+
+  One reading: a sum above 288 comes out as sum − 288, and a sum of 256-288 saturates to 255.
+  The ALPHA_CVG_SEL points also need full coverage to give A = 32 or 33, or B to differ from
+  (memory coverage + 1) · 4. These points can't separate those alternatives, so this is left
+  for a blender ROM that can.
 
 **Antialiasing with Z** (raster.rs): an antialiased edge pixel blends with memory only when its
 depth is within dz of the depth in memory, which is the shared edge of two adjacent triangles of
