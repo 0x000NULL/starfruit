@@ -129,7 +129,20 @@ Every ROM's 60-field frame is pinned in `tests/golden.toml` `[krom_rdp]` (gate:
   The AA quarter matches apart from a darker outline on the bilinear rectangle in the
   COLOR_ON_CVG | CVG_X_ALPHA cells. Pinned as our output.
 
-  *Fitted, unverified, not implemented: the blender's overflow without the divide.*
+  *Implemented, FITTED from krom AlphaCoverage's hardware capture: one ROM, mechanism unknown*
+  (`force_blend_sum`, approved 2026-10-14). The rule applies only under
+  force_blend (no divide), to sums above 255; every other blender path is unchanged. With
+  v = (P·A + M·B) >> 5:
+  - v > 288 gives v − 280, capped at 255;
+  - 256 ≤ v ≤ 288 saturates to 255.
+
+  Subtracting 288 made every overflowed value exactly one 5-bit step low against the capture;
+  280 matches them all. The 256-288 band rests on one point, G 288 → 255. With the rule, the
+  FORCE_BLEND quarters reproduce the capture's cyan fringes, the light-grey ALPHA_CVG_SEL cells
+  and row 4's green and black cells, none of which a clamp can produce. One mismatch remains,
+  the bilinear-edge texels (R 42 on hardware against 29), from partial-alpha rounding. Unit test
+  `force_blend_overflow_breakpoints` pins 255, 256, 288, 289 and the cap. The investigation's
+  data points:
   FORCE_BLEND, rows where B is memory coverage (B_M2B_0_1). The capture shows hardware-only
   arithmetic: an emulator would clamp, and the hardware visibly doesn't. Sums are
   (P·A + M·B) / 32 with A = 31 and B = (memory coverage + 1) · 4 = 32 unless noted, before any
@@ -142,10 +155,8 @@ Every ROM's 60-field frame is pinned in `tests/golden.toml` `[krom_rdp]` (gate:
   - row 3, ALPHA_CVG_SEL, white: 255 → 231 (E7h), which fits only if A + B = 65
   - row 3, a bilinear edge texel: R overflows to 66 (42h) while G (247) is unchanged
 
-  One reading: a sum above 288 comes out as sum − 288, and a sum of 256-288 saturates to 255.
-  The ALPHA_CVG_SEL points also need full coverage to give A = 32 or 33, or B to differ from
-  (memory coverage + 1) · 4. These points can't separate those alternatives, so this is left
-  for a blender ROM that can.
+  These sums are computed with our inputs; the ALPHA_CVG_SEL cells match the capture under the
+  rule as implemented, with no change to A or B.
 
 **Texture LOD** (raster.rs `lod`, M7; triangles with tex_lod_en):
 

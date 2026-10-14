@@ -126,6 +126,13 @@ struct Pixel {
     dz: u32,
 }
 
+/// A force_blend (no divide) blender sum past 255. FITTED from krom AlphaCoverage's hardware
+/// capture, one ROM, mechanism unknown (docs/COMPAT.md): a sum above 288 comes out as sum - 280,
+/// one from 256 to 288 saturates to 255. Below 256 it is the sum, as before.
+fn force_blend_sum(v: i32) -> i32 {
+    if v > 288 { (v - 280).min(255) } else { v }
+}
+
 /// Texture LOD from L (the texel step per pixel in 1/32 texels): (TEX0's tile, LOD_FRACTION).
 /// n64brew (Set Primitive Color): L = 32 * 2^N selects tile base + N, bounded by the triangle's
 /// maximum level; below `min_level` the base tile is used. LOD_FRACTION is L / 2^N - 1 in
@@ -740,7 +747,14 @@ impl Rdp {
                 let div = !m.force_blend && last && aw + bw > 0;
                 for ch in 0..3 {
                     let sum = p[ch] * aw + mm[ch] * bw;
-                    rgb[ch] = if div { sum / (aw + bw) } else { sum >> 5 }.clamp(0, 255);
+                    rgb[ch] = if div {
+                        sum / (aw + bw)
+                    } else if m.force_blend {
+                        force_blend_sum(sum >> 5)
+                    } else {
+                        sum >> 5
+                    }
+                    .clamp(0, 255);
                 }
             } else {
                 rgb = p;
@@ -868,6 +882,20 @@ mod tests {
         assert_eq!(lod(40, 3, 48, 1), (1, 0));
         assert_eq!(lod(1000, 2, 0, 0), (2, 0));
         assert_eq!(lod(1000, 2, 0, 7), (1, 0));
+    }
+
+    /// The fitted force_blend overflow's breakpoints (krom AlphaCoverage), after the clamp the
+    /// blender applies.
+    #[test]
+    fn force_blend_overflow_breakpoints() {
+        let out = |v: i32| force_blend_sum(v).clamp(0, 255);
+        assert_eq!(out(255), 255);
+        assert_eq!(out(256), 255);
+        assert_eq!(out(288), 255);
+        assert_eq!(out(289), 9);
+        assert_eq!(out(502), 222);
+        assert_eq!(out(535), 255);
+        assert_eq!(out(600), 255);
     }
 
     #[test]
