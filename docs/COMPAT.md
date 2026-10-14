@@ -313,7 +313,7 @@ hands over to the game; nothing renders before the RSP and RDP (M2).
 | Super Mario 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K (M3) | plays: file A, the intro, Mario on the castle grounds (M5 checkpoints; the M3 play run) |
 | The Legend of Zelda: Ocarina of Time (USA) (Rev 2) | 6105 (98BC2C86h) | SRAM | plays: the title, a new file (SRAM written), the opening, Link under control in his house (M6) |
 | Mario Kart 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K, Controller Pak | plays: a four-player race in split screen, a Controller Pak in each controller |
-| GoldenEye 007 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | plays: the Dam on Agent, walking and strafing; **known gap: no gun or HUD drawn (M7)** |
+| GoldenEye 007 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | plays: the Dam on Agent: the intro cinematic, then the PPK and ammo counter, walking and strafing |
 | Star Fox 64 (USA) (Rev 1) | 6101 (6170A4A1h) | EEPROM 4K, Rumble Pak | plays: Corneria, firing and bombs; runs the Rumble Pak |
 | Paper Mario (USA) | 6103 (0B050EE0h) | FlashRAM | plays the prologue: a new file (FlashRAM written), to the castle party |
 
@@ -321,9 +321,11 @@ hands over to the game; nothing renders before the RSP and RDP (M2).
 `tests/input/`; reviewed from a contact sheet, 2026-10-13, 44 frames). Each
 title starts from power-on with a blank save. `saves` asks that the chip was written (SM64,
 Paper Mario); `rumbles` that the Rumble Pak motor ran (Star Fox 64). Every hash is the same under
-the reference interpreter. GoldenEye's `bond`, `walk` and `strafe` are regression pins of a known
-gap, not correct frames: no gun or HUD is drawn in-game (M7). They move, with a sheet, when the
-HUD is fixed. GoldenEye's menus move a crosshair with the stick (the D-pad does not), and the
+the reference interpreter. GoldenEye's `bond` and `intro` are the Dam's intro cinematic
+(about fields 3550-4100), which draws no gun or HUD by design and ignores the pad. `gun`, `walk`
+and `strafe` are play after it. Until 2026-10-14 the walk and strafe checkpoints sat inside
+the cinematic and were filed as a missing gun/HUD (M7). It was never an emulation fault.
+GoldenEye's menus move a crosshair with the stick (the D-pad does not), and the
 crosshair stays where the last screen left it.
 
 The M2 title pins (`tests/golden.toml` `[titles]`, gate `starfruit-test/tests/titles.rs`, run

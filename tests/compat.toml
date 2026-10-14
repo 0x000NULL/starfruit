@@ -54,8 +54,8 @@ code = "NGEE"
 rom = "GoldenEye 007 (USA).z64"
 script = "ge-dam.toml"
 [title.pins]
-# bond, walk and strafe are regression pins of a known gap, not correct frames: no gun or HUD
-# is drawn in-game (M7). They move, with a sheet, when the HUD is fixed.
+# bond and intro are the level's intro cinematic (no gun or HUD by design, it ignores the pad);
+# gun, walk and strafe are play after it, with the PPK and the ammo counter.
 "title@1920" = "87a20e8a3e67ea3b"
 "files@2160" = "83c29dd2f9568e75"
 "missions@2400" = "4731e46181ce36cc"
@@ -63,8 +63,10 @@ script = "ge-dam.toml"
 "objectives@2640" = "b4fc071517bfc8bd"
 "dam@3240" = "85987aae15ffec87"
 "bond@3600" = "95e00c7256f825ba"
-"walk@3690" = "b0f1c79b67ebc0a7"
-"strafe@3780" = "b54d6d2b4be3550c"
+"intro@4020" = "1e859bed1e269bb3"
+"gun@4170" = "5526033afbcf61cc"
+"walk@4290" = "a0d5b04375841211"
+"strafe@4380" = "b52c5c4fada0d7f2"
 
 [[title]]
 name = "sf64"

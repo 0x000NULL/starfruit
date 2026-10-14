@@ -30,18 +30,20 @@ at = 2700
 buttons = ["START"]
 frames = 3
 
-# on the dam: walk ahead, then strafe left and right on the C buttons (a guard opens fire)
+# on the dam: the level's intro cinematic (camera sweep, Bond turns to the camera) runs to about
+# field 4100 and ignores the pad; then the gun and the ammo counter come up. Walk ahead, then
+# strafe left and right on the C buttons.
 [[step]]
-at = 3600
+at = 4200
 stick = [0, 80]
 frames = 90
 
 [[step]]
-at = 3700
+at = 4300
 buttons = ["C_LEFT"]
 frames = 40
 
 [[step]]
-at = 3750
+at = 4350
 buttons = ["C_RIGHT"]
 frames = 40
