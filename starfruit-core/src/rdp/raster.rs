@@ -281,7 +281,7 @@ impl Rdp {
     }
 
     fn skip_line(&self, y: i32) -> bool {
-        self.scissor.field && (y & 1 != 0) != self.scissor.odd
+        (self.scissor.field && (y & 1 != 0) != self.scissor.odd) || (self.band.0 > 1 && (y as u32 >> 3) % self.band.0 != self.band.1)
     }
 
     fn fill_pixel(&mut self, mem: &mut [u8], x: i32, y: i32) {
@@ -785,7 +785,7 @@ impl Rdp {
 
     fn read_z(&self, mem: &[u8], a: u32) -> (u32, u32) {
         let v = (rd8(mem, a) as u32) << 8 | rd8(mem, a + 1) as u32;
-        let h = self.hidden.get(((a & 0xFF_FFFF) >> 1) as usize).copied().unwrap_or(0) as u32;
+        let h = self.hidden.get(((a & 0xFF_FFFF) >> 1) as usize).unwrap_or(0) as u32;
         (z_decompress(v >> 2), (v & 3) << 2 | h)
     }
 
@@ -795,7 +795,7 @@ impl Rdp {
             2 => {
                 let a = base + i * 2;
                 let v = (rd8(mem, a) as u32) << 8 | rd8(mem, a + 1) as u32;
-                let h = self.hidden.get(((a & 0xFF_FFFF) >> 1) as usize).copied().unwrap_or(0) as u32;
+                let h = self.hidden.get(((a & 0xFF_FFFF) >> 1) as usize).unwrap_or(0) as u32;
                 // Five bits shifted up, not replicated: an alpha-0 blend then writes memory back
                 // unchanged through the dither (krom's texture rectangles keep their background).
                 let c = |x: u32| (x << 3) as i32;
@@ -840,9 +840,7 @@ impl Rdp {
     fn write16(&mut self, mem: &mut [u8], a: u32, v: u16, hidden: u8) {
         let a = a & 0xFF_FFFE;
         write_bytes(mem, a, &v.to_be_bytes());
-        if let Some(h) = self.hidden.get_mut((a >> 1) as usize) {
-            *h = hidden;
-        }
+        self.hidden.set((a >> 1) as usize, hidden);
     }
 }
 

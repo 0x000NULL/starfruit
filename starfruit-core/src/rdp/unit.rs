@@ -23,11 +23,20 @@
 //! So every access lands in the same order as in the serial run. The worker writes RDRAM through
 //! a raw pointer to `Rdram::mem`, which is allocated once and never resized; the emulation thread
 //! never touches a marked page while the worker may be writing it.
+//!
+//! Several workers (`workers`, default 2) split the rows: each runs its own replica of the RDP,
+//! which takes every command (so modes, tiles and TMEM stay alike) but draws only the rows of its
+//! 8-row bands (`Rdp::band`). A pixel is drawn by one replica, in the stream's order, so each
+//! sees exactly what the serial RDP would. Nothing else crosses rows: the noise is a hash of
+//! draw, pixel and use (`Rdp::noise_at`), and the ninth bits are one buffer shared by the
+//! replicas (`hidden`). Every Set Color Image and Set Z Image is a barrier, so no replica draws
+//! into a new image while another still draws into the old one (the images may overlap). A batch
+//! is finished when every worker has finished it. `tests/rdp_workers.rs` checks 1, 2 and 3.
 
 use super::{Image, Modes, Rdp, Scissor, cmd_len, image, rd8};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::Instant;
 use std::thread::JoinHandle;
 
@@ -58,25 +67,34 @@ struct Ram(*mut u8, usize);
 // SAFETY: the pointer is only dereferenced by the worker, under the page rules in the module doc.
 unsafe impl Send for Ram {}
 
-/// Batches the worker has finished, and whether it panicked.
+/// Per worker: the batches it has finished and the nanoseconds it spent drawing (the bench's
+/// profile); and whether any of them panicked.
 struct Done {
-    batches: u64,
+    batches: Vec<u64>,
+    busy_ns: Vec<u64>,
     panicked: bool,
-    /// Nanoseconds the worker spent drawing (the bench's profile).
-    busy_ns: u64,
 }
 
+impl Done {
+    /// Batches every worker has finished.
+    fn all(&self) -> u64 {
+        self.batches.iter().copied().min().unwrap_or(0)
+    }
+}
+
+/// The worker threads: one RDP replica each, every one taking every batch and drawing the rows
+/// of its bands (`Rdp::band`); replica 0 is the unit's own RDP.
 struct Worker {
-    tx: Option<Sender<Vec<Item>>>,
+    tx: Vec<Sender<Arc<Vec<Item>>>>,
     done: Arc<(Mutex<Done>, Condvar)>,
-    handle: Option<JoinHandle<()>>,
+    handles: Vec<JoinHandle<()>>,
     ram: Ram,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.tx = None;
-        if let Some(h) = self.handle.take() {
+        self.tx.clear();
+        for h in self.handles.drain(..) {
             let _ = h.join();
         }
     }
@@ -95,8 +113,10 @@ struct Range {
 
 pub struct RdpUnit {
     rdp: Arc<Mutex<Rdp>>,
-    /// Use a worker thread (spawned at the first batch).
+    /// Use worker threads (spawned at the first batch).
     pub threaded: bool,
+    /// How many workers draw (rows split in 8-row bands); STARFRUIT_RDP_WORKERS, default 2.
+    pub workers: u32,
     worker: Option<Worker>,
     /// Batches sent to the worker.
     sent: u64,
@@ -123,6 +143,7 @@ impl RdpUnit {
         RdpUnit {
             rdp: Arc::new(Mutex::new(Rdp::new(rdram_size))),
             threaded: false,
+            workers: std::env::var("STARFRUIT_RDP_WORKERS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, 8),
             worker: None,
             sent: 0,
             batch: Vec::new(),
@@ -143,7 +164,8 @@ impl RdpUnit {
     /// The bench's profile: (nanoseconds the worker spent drawing, nanoseconds the emulation
     /// thread waited on it), since the worker started.
     pub fn profile(&self) -> (u64, u64) {
-        let busy = self.worker.as_ref().map_or(0, |w| w.done.0.lock().unwrap().busy_ns);
+        // The busiest worker: the one the emulation thread waits for.
+        let busy = self.worker.as_ref().map_or(0, |w| w.done.0.lock().unwrap().busy_ns.iter().copied().max().unwrap_or(0));
         (busy, self.wait_ns.load(Ordering::Relaxed))
     }
 
@@ -156,8 +178,14 @@ impl RdpUnit {
     /// Runs serially from now on (finishing what the worker has first).
     pub fn set_serial(&mut self, mem: &mut [u8]) {
         self.drain(mem);
-        self.worker = None;
+        self.stop_workers();
         self.threaded = false;
+    }
+
+    /// Stops the workers (all idle) and makes the unit's RDP draw every row again.
+    fn stop_workers(&mut self) {
+        self.worker = None;
+        self.rdp.lock().unwrap().solo();
     }
 
     /// Stops the worker after it finishes what it was sent (dropping a System; no checks, it may
@@ -212,11 +240,14 @@ impl RdpUnit {
         let ram = Ram(mem.as_mut_ptr(), mem.len());
         if self.worker.as_ref().is_some_and(|w| w.ram != ram) {
             self.wait_idle();
-            self.worker = None;
+            self.stop_workers();
         }
-        let worker = self.worker.get_or_insert_with(|| spawn(self.rdp.clone(), ram));
-        let batch = std::mem::take(&mut self.batch);
-        worker.tx.as_ref().unwrap().send(batch).expect("RDP worker gone");
+        let workers = self.workers;
+        let worker = self.worker.get_or_insert_with(|| spawn(self.rdp.clone(), ram, workers));
+        let batch = Arc::new(std::mem::take(&mut self.batch));
+        for tx in &worker.tx {
+            tx.send(batch.clone()).expect("RDP worker gone");
+        }
         self.sent += 1;
         // Ranges of batches the worker has finished need no wait: drop them as we go, so the
         // list (and the marks) stay as short as the work in flight.
@@ -287,7 +318,7 @@ impl RdpUnit {
 
     /// Batches the worker has finished.
     fn done(&self) -> u64 {
-        self.worker.as_ref().map_or(self.sent, |w| w.done.0.lock().unwrap().batches)
+        self.worker.as_ref().map_or(self.sent, |w| w.done.0.lock().unwrap().all())
     }
 
     fn wait_idle(&self) {
@@ -299,9 +330,9 @@ impl RdpUnit {
         let Some(w) = &self.worker else { return };
         let (lock, cv) = &*w.done;
         let mut d = lock.lock().unwrap();
-        if d.batches < batch && !d.panicked {
+        if d.all() < batch && !d.panicked {
             let t = Instant::now();
-            while d.batches < batch && !d.panicked {
+            while d.all() < batch && !d.panicked {
                 d = cv.wait(d).unwrap();
             }
             self.wait_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -405,56 +436,76 @@ impl RdpUnit {
     }
 }
 
-fn spawn(rdp: Arc<Mutex<Rdp>>, ram: Ram) -> Worker {
-    let (tx, rx): (Sender<Vec<Item>>, Receiver<Vec<Item>>) = channel();
-    let done = Arc::new((Mutex::new(Done { batches: 0, panicked: false, busy_ns: 0 }), Condvar::new()));
-    let d = done.clone();
-    let handle = std::thread::Builder::new()
-        .name("starfruit-rdp".into())
-        .spawn(move || {
-            let ram = ram;
-            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                while let Ok(batch) = rx.recv() {
-                    let t = Instant::now();
-                    {
-                        let mut rdp = rdp.lock().unwrap();
-                        // SAFETY: Rdram::mem outlives the worker (the System drops the unit, and
-                        // with it the worker, before RDRAM) and is never resized; the emulation
-                        // thread keeps off the pages this batch may write (module doc).
-                        let mem = unsafe { std::slice::from_raw_parts_mut(ram.0, ram.1) };
-                        for item in batch {
-                            match item {
-                                Item::Word(w) => rdp.push(w, mem, None),
-                                Item::Load(w, snap) => rdp.push(w, mem, Some(&snap)),
-                            };
+fn spawn(rdp: Arc<Mutex<Rdp>>, ram: Ram, count: u32) -> Worker {
+    let done = Arc::new((
+        Mutex::new(Done { batches: vec![0; count as usize], busy_ns: vec![0; count as usize], panicked: false }),
+        Condvar::new(),
+    ));
+    let mut replicas = vec![rdp.clone()];
+    if count > 1 {
+        let barrier = Arc::new(Barrier::new(count as usize));
+        let mut r0 = rdp.lock().unwrap();
+        for k in 1..count {
+            replicas.push(Arc::new(Mutex::new(r0.replica(count, k, &barrier))));
+        }
+        r0.band = (count, 0);
+        r0.sync = Some(barrier);
+    }
+    let (mut tx, mut handles) = (Vec::new(), Vec::new());
+    for (k, rdp) in replicas.into_iter().enumerate() {
+        let (t, rx): (Sender<Arc<Vec<Item>>>, Receiver<Arc<Vec<Item>>>) = channel();
+        tx.push(t);
+        let d = done.clone();
+        let handle = std::thread::Builder::new()
+            .name(format!("starfruit-rdp{k}"))
+            .spawn(move || {
+                let ram = ram;
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    while let Ok(batch) = rx.recv() {
+                        let t = Instant::now();
+                        {
+                            let mut rdp = rdp.lock().unwrap();
+                            // SAFETY: Rdram::mem outlives the workers (the System drops the unit,
+                            // and with it the workers, before RDRAM) and is never resized; the
+                            // emulation thread keeps off the pages this batch may write, and each
+                            // worker writes only the rows of its bands (module doc).
+                            let mem = unsafe { std::slice::from_raw_parts_mut(ram.0, ram.1) };
+                            for item in batch.iter() {
+                                match item {
+                                    Item::Word(w) => rdp.push(*w, mem, None),
+                                    Item::Load(w, snap) => rdp.push(*w, mem, Some(snap)),
+                                };
+                            }
                         }
+                        let busy = t.elapsed().as_nanos() as u64;
+                        let (lock, cv) = &*d;
+                        {
+                            let mut g = lock.lock().unwrap();
+                            g.batches[k] += 1;
+                            g.busy_ns[k] += busy;
+                        }
+                        cv.notify_all();
                     }
-                    let busy = t.elapsed().as_nanos() as u64;
+                }));
+                if run.is_err() {
                     let (lock, cv) = &*d;
-                    {
-                        let mut g = lock.lock().unwrap();
-                        g.batches += 1;
-                        g.busy_ns += busy;
+                    if let Ok(mut g) = lock.lock() {
+                        g.panicked = true;
                     }
                     cv.notify_all();
                 }
-            }));
-            if run.is_err() {
-                let (lock, cv) = &*d;
-                if let Ok(mut g) = lock.lock() {
-                    g.panicked = true;
-                }
-                cv.notify_all();
-            }
-        })
-        .expect("spawning the RDP worker");
-    Worker { tx: Some(tx), done, handle: Some(handle), ram }
+            })
+            .expect("spawning an RDP worker");
+        handles.push(handle);
+    }
+    Worker { tx, done, handles, ram }
 }
 
 impl Clone for RdpUnit {
     /// A serial copy of the RDP as it stands once the worker is done.
     fn clone(&self) -> RdpUnit {
-        let rdp = self.state().clone();
+        let mut rdp = self.state().clone();
+        rdp.solo();
         let mut u = RdpUnit::new(self.marks.len() << PAGE);
         u.rdp = Arc::new(Mutex::new(rdp));
         u

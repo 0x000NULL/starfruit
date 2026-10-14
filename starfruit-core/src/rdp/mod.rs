@@ -8,6 +8,7 @@
 //! reference pictures), each noted where it is used. `unit.rs` runs it on the emulation thread or
 //! on a worker thread (`RdpUnit`).
 
+pub mod hidden;
 mod raster;
 mod tex;
 pub mod unit;
@@ -160,13 +161,22 @@ pub struct Rdp {
     pub z_addr: u32,
     pub tiles: [Tile; 8],
     pub tmem: Vec<u8>,
-    /// RDRAM's ninth bits, two per 16-bit halfword (coverage under 16-bit pixels, dz under Z).
-    pub hidden: Vec<u8>,
+    /// RDRAM's ninth bits, two per 16-bit halfword (coverage under 16-bit pixels, dz under Z),
+    /// shared with this RDP's replicas when it draws on several workers.
+    pub hidden: hidden::Hidden,
     /// Draws so far: with the pixel and the use, the seed of the noise (`noise_at`).
     noise: u32,
     /// The pixel the 1/2-cycle pipeline is on (the combiner's noise input).
     #[cfg_attr(feature = "savestate", serde(skip))]
     px_at: (i32, i32),
+    /// With several workers: (how many, which one this replica is). It draws only rows y with
+    /// (y / 8) mod count = which (`skip_line`). (0, 0) or (1, 0): every row.
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    pub(crate) band: (u32, u32),
+    /// With several workers: every replica meets here at each Set Color Image / Set Z Image, so
+    /// no replica draws into a new image while another still draws into the old one.
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    pub(crate) sync: Option<std::sync::Arc<std::sync::Barrier>>,
     /// Debugging, from the environment at power-on: STARFRUIT_RDP_TRACE prints every command,
     /// STARFRUIT_RDP_PIXEL=x,y the pipeline's inputs at that pixel.
     #[cfg_attr(feature = "savestate", serde(skip))]
@@ -200,9 +210,11 @@ impl Rdp {
             z_addr: 0,
             tiles: [Tile::default(); 8],
             tmem: vec![0; 4096],
-            hidden: vec![0; rdram_size / 2],
+            hidden: hidden::Hidden::new(rdram_size / 2),
             noise: 1,
             px_at: (0, 0),
+            band: (1, 0),
+            sync: None,
             trace: std::env::var_os("STARFRUIT_RDP_TRACE").is_some(),
             probe: std::env::var("STARFRUIT_RDP_PIXEL").ok().and_then(|v| {
                 let (x, y) = v.split_once(',')?;
@@ -326,12 +338,41 @@ impl Rdp {
                 ];
             }
             0x3D => self.tex_img = image(w),
-            0x3E => self.z_addr = f(0, 0xFF_FFFF),
-            0x3F => self.color = image(w),
+            0x3E => {
+                self.meet();
+                self.z_addr = f(0, 0xFF_FFFF)
+            }
+            0x3F => {
+                self.meet();
+                self.color = image(w)
+            }
             // No-ops and syncs (no pipeline to wait for).
             _ => {}
         }
         false
+    }
+
+    /// With several workers: waits until every replica reaches this image change.
+    fn meet(&self) {
+        if let Some(b) = &self.sync {
+            b.wait();
+        }
+    }
+
+    /// Draws every row again, meeting no one (the workers stopped, or a copy of the state).
+    pub(crate) fn solo(&mut self) {
+        self.band = (1, 0);
+        self.sync = None;
+    }
+
+    /// A replica for another worker: this RDP's state, sharing its ninth bits, drawing the rows
+    /// of band `which` of `count`, meeting the others at `sync`.
+    pub(crate) fn replica(&self, count: u32, which: u32, sync: &std::sync::Arc<std::sync::Barrier>) -> Rdp {
+        let mut r = self.clone();
+        r.hidden = self.hidden.share();
+        r.band = (count, which);
+        r.sync = Some(sync.clone());
+        r
     }
 
     /// A pseudo-random value for noise and random dither at pixel (x, y), for one `use` of it

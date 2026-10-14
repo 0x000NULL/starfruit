@@ -203,6 +203,12 @@ impl N64 {
         self.sys.set_rdp_threaded(!on);
     }
 
+    /// How many worker threads draw (rows split in 8-row bands; every count gives the same
+    /// frames). Takes effect when the workers next start: set it before the first field.
+    pub fn set_rdp_workers(&mut self, n: u32) {
+        self.sys.rdp.workers = n.clamp(1, 8);
+    }
+
     /// Runs until the VI starts its next field (bounded by two frames' worth of cycles).
     pub fn run_frame(&mut self) {
         let limit = self.sys.cycles + 2 * system::CYCLES_PER_FRAME_PAL;
