@@ -8,6 +8,17 @@
 //! What the CPU can see (PC, status, the memories) stays in `System`; `Rsp` holds the register
 //! files and IMEM predecoded (`code`), decoded again whenever `Sp::imem_clean` is false (any
 //! CPU store or DMA into IMEM clears it). `run` executes while the SP is not halted.
+//!
+//! Slices (M8, `N64::block`): `run_ahead` executes the RSP's next instructions before the CPU
+//! runs the time they are due in, as long as each is *local*: it reads and writes only the RSP's
+//! own registers, DMEM, its PC, the next DMA's addresses and the semaphore, and reads only SP/DP
+//! registers that nothing changes until the RSP's next non-local instruction or a CPU access
+//! that `sync` goes before (`local`). Everything else the RSP does that the rest of the machine
+//! sees goes through a COP0 write (an SP DMA, which copies at once, SP_STATUS, the DP's
+//! registers) or BREAK, and those are never run ahead. So the steps run ahead (`ahead`) cannot be told from steps run on
+//! time, and `run` pays for them later instead of executing; if the CPU is about to look at the
+//! RSP's state before they are paid for, `sync` goes back to the checkpoint taken where the lead
+//! began and replays only the steps due by now.
 
 pub mod vu;
 
@@ -139,6 +150,37 @@ fn decode(op: u32) -> K {
     }
 }
 
+/// Where a lead began (`Rsp::run_ahead`): everything a local step can change.
+#[derive(Clone)]
+struct Checkpoint {
+    r: [u32; 32],
+    branch: Option<u32>,
+    vu: Vu,
+    retired: u64,
+    pc: u32,
+    dmem: Box<[u8; 0x1000]>,
+    /// What local COP0 writes and reads change: the next DMA's addresses and the semaphore.
+    mem_addr_next: u32,
+    dram_addr_next: u32,
+    semaphore: bool,
+}
+
+impl Default for Checkpoint {
+    fn default() -> Checkpoint {
+        Checkpoint {
+            r: [0; 32],
+            branch: None,
+            vu: Vu::default(),
+            retired: 0,
+            pc: 0,
+            dmem: Box::new([0; 0x1000]),
+            mem_addr_next: 0,
+            dram_addr_next: 0,
+            semaphore: false,
+        }
+    }
+}
+
 #[derive(Clone)]
 #[cfg_attr(feature = "savestate", derive(serde::Serialize, serde::Deserialize))]
 pub struct Rsp {
@@ -154,6 +196,23 @@ pub struct Rsp {
     /// state starts false, so this is rebuilt).
     #[cfg_attr(feature = "savestate", serde(skip, default = "blank_code"))]
     code: Box<[(u32, K); 1024]>,
+    /// Local steps executed ahead of the time that pays for them (`run_ahead`). Zero at every
+    /// field's end (`N64::run_frame` syncs), so never in a save state.
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    pub(crate) ahead: u64,
+    /// The state where the lead began and the steps executed since (valid while `ahead` > 0).
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    ckpt: Box<Checkpoint>,
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    since: u64,
+    /// Debug: every lead, once paid for, is replayed one step at a time from its checkpoint and
+    /// compared with what ran ahead, each step checked to leave the rest of the machine as it
+    /// found it (`STARFRUIT_RSP_CHECK=1`).
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    pub check: bool,
+    /// Leads begun, steps run ahead and syncs that went back (speed reporting).
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    pub lead_stats: [u64; 3],
 }
 
 fn blank_code() -> Box<[(u32, K); 1024]> {
@@ -162,7 +221,19 @@ fn blank_code() -> Box<[(u32, K); 1024]> {
 
 impl Default for Rsp {
     fn default() -> Rsp {
-        Rsp { r: [0; 32], branch: None, vu: Vu::default(), debt: 0, retired: 0, code: blank_code() }
+        Rsp {
+            r: [0; 32],
+            branch: None,
+            vu: Vu::default(),
+            debt: 0,
+            retired: 0,
+            code: blank_code(),
+            ahead: 0,
+            ckpt: Box::default(),
+            since: 0,
+            check: false,
+            lead_stats: [0; 3],
+        }
     }
 }
 
@@ -171,6 +242,7 @@ impl Rsp {
     #[inline]
     pub fn run(&mut self, sys: &mut System, cpu_cycles: u32) {
         if sys.sp.status & SP_HALTED != 0 {
+            debug_assert_eq!(self.ahead, 0, "halted with a lead");
             self.debt = 0;
             return;
         }
@@ -183,6 +255,16 @@ impl Rsp {
         }
         // 62.5 MHz against 93.75 MHz.
         self.debt += cpu_cycles as u64 * 2;
+        if self.ahead > 0 {
+            // Steps already run ahead are paid for, not executed again.
+            let paid = (self.debt / 3).min(self.ahead);
+            self.debt -= 3 * paid;
+            self.ahead -= paid;
+            if self.ahead > 0 {
+                return;
+            }
+            self.lead_paid(sys);
+        }
         while self.debt >= 3 {
             self.debt -= 3;
             self.step(sys);
@@ -217,6 +299,14 @@ impl Rsp {
             i += k;
             sys.cycles += k;
             self.debt = self.debt + 2 * k - 3;
+            if self.ahead > 0 {
+                // run ahead already (local: neither the interrupt line nor an event moves)
+                self.ahead -= 1;
+                if self.ahead == 0 {
+                    self.lead_paid(sys);
+                }
+                continue;
+            }
             self.step(sys);
             if sys.sp.status & SP_HALTED != 0 {
                 self.debt = 0;
@@ -226,6 +316,119 @@ impl Rsp {
                 return i;
             }
         }
+    }
+
+    /// Runs ahead of the CPU (slices, see the module): executes the next instructions while each
+    /// is `local`, up to the last one due within `budget` CPU cycles from now, adding them to
+    /// `ahead`. Returns how many CPU cycles from now the next one is due, which is not local (the
+    /// CPU stops once it has run that long, and `run` executes it after the CPU instruction that
+    /// got there, as the per-instruction protocol does), or `u64::MAX` when none is due within
+    /// the budget. The RSP is not halted.
+    pub fn run_ahead(&mut self, sys: &mut System, budget: u64) -> u64 {
+        if std::mem::take(&mut sys.sp.pc_written) {
+            self.branch = None;
+        }
+        if !sys.sp.imem_clean {
+            self.predecode(sys);
+        }
+        loop {
+            // Instruction `ahead + 1` is paid for once the debt reaches 3 (ahead + 1), 2 a cycle.
+            let due = (3 * (self.ahead + 1) - self.debt).div_ceil(2);
+            if due > budget {
+                return u64::MAX;
+            }
+            let (op, k) = self.code[(sys.sp.pc >> 2 & 0x3FF) as usize];
+            if !local(sys, op, k, sys.cycles + due) {
+                return due;
+            }
+            if self.ahead == 0 {
+                self.checkpoint(sys);
+            }
+            self.step(sys);
+            self.ahead += 1;
+            self.since += 1;
+            self.lead_stats[1] += 1;
+        }
+    }
+
+    /// Back to the state at the time paid for: the checkpoint, then only the steps due by now.
+    /// Before the CPU reads DMEM or SP_PC or writes the SP or DP (`N64::step`), and at a field's
+    /// end.
+    pub fn sync(&mut self, sys: &mut System) {
+        if self.ahead == 0 {
+            return;
+        }
+        let replay = self.since - self.ahead;
+        self.restore(sys);
+        self.ahead = 0;
+        self.since = 0;
+        self.lead_stats[2] += 1;
+        for _ in 0..replay {
+            self.step(sys);
+        }
+    }
+
+    #[cold]
+    fn checkpoint(&mut self, sys: &System) {
+        let c = &mut *self.ckpt;
+        c.r = self.r;
+        c.branch = self.branch;
+        c.vu.clone_from(&self.vu);
+        c.retired = self.retired;
+        c.pc = sys.sp.pc;
+        c.dmem.copy_from_slice(&sys.sp.mem[..0x1000]);
+        c.mem_addr_next = sys.sp.mem_addr_next;
+        c.dram_addr_next = sys.sp.dram_addr_next;
+        c.semaphore = sys.sp.semaphore;
+        self.since = 0;
+        self.lead_stats[0] += 1;
+    }
+
+    fn restore(&mut self, sys: &mut System) {
+        let c = &*self.ckpt;
+        self.r = c.r;
+        self.branch = c.branch;
+        self.vu.clone_from(&c.vu);
+        self.retired = c.retired;
+        sys.sp.pc = c.pc;
+        sys.sp.mem[..0x1000].copy_from_slice(&c.dmem[..]);
+        sys.sp.mem_addr_next = c.mem_addr_next;
+        sys.sp.dram_addr_next = c.dram_addr_next;
+        sys.sp.semaphore = c.semaphore;
+    }
+
+    /// The lead is paid for: done with its checkpoint (in `check` mode, after replaying it).
+    fn lead_paid(&mut self, sys: &mut System) {
+        if self.check {
+            self.verify_lead(sys);
+        }
+        self.since = 0;
+    }
+
+    /// `check` mode: the lead replayed one step at a time from its checkpoint must end where it
+    /// ended running ahead, each step leaving the interrupt line, the next event, the SP's
+    /// status and DMA and the DP's registers as they were.
+    #[cold]
+    fn verify_lead(&mut self, sys: &mut System) {
+        use crate::cpu::Bus;
+        let state = |r: &Rsp, sys: &System| {
+            let sp = &sys.sp;
+            let regs = (sp.pc, sp.mem_addr_next, sp.dram_addr_next, sp.semaphore);
+            (r.r, r.branch, r.vu.clone(), r.retired, regs, sp.mem[..0x1000].to_vec())
+        };
+        let ahead = state(self, sys);
+        self.restore(sys);
+        let seen = |sys: &System| {
+            (Bus::irq(sys), sys.next_event(), sys.sp.status, sys.sp.busy_until, sys.dp.start, sys.dp.end, sys.dp.current, sys.dp.status)
+        };
+        for i in 0..self.since {
+            let before = seen(sys);
+            let pc = sys.sp.pc;
+            self.step(sys);
+            assert!(seen(sys) == before, "STARFRUIT_RSP_CHECK: step {i} of a lead (at {pc:03x}) was not local");
+        }
+        let replayed = state(self, sys);
+        assert!(replayed == ahead, "STARFRUIT_RSP_CHECK: a lead of {} steps replayed differently", self.since);
     }
 
     /// Decodes IMEM again after a write into it.
@@ -344,6 +547,37 @@ impl Rsp {
     }
 }
 
+/// Whether the instruction `op` (`k`), due at cycle `due`, is local (`Rsp::run_ahead`). The
+/// RSP's only ways out are COP0 and BREAK. BREAK never is. Of the COP0 writes, those that only
+/// set the next DMA's addresses (rd 0, 1: latched until a DMA starts, which is never local) or
+/// release the semaphore (rd 7), or do nothing (rd 5, 6), are; a DMA (rd 2, 3), SP_STATUS (rd 4)
+/// and the DP's registers (rd 8 on) are not. Of the reads, the DP's CLOCK (rd 12, and its alias
+/// at rd 4 + 8n for n >= 1: the time) is not. The SP's DMA busy bits (rd 4 STATUS, rd 6
+/// DMA_BUSY) are while no SP DMA is in flight (then only a non-local COP0 write or a CPU write,
+/// which syncs first, starts one), or while it ends at least `MAX_STEP` cycles after `due`:
+/// whatever CPU instruction pays for the read ends before the DMA does, so its completion event
+/// runs after the read in any case. Everything else they read (the semaphore, which reading
+/// sets; rd 0-3 and 5; the DP's START, END, CURRENT and STATUS; the zeros) changes only through
+/// the RSP's own COP0 writes or a CPU access, which syncs first (`Cpu::may_touch_rsp`), so
+/// those are local, and the checkpoint keeps what local writes change.
+#[inline]
+fn local(sys: &System, op: u32, k: K, due: u64) -> bool {
+    let rd = (op >> 11) & 31;
+    match k {
+        K::Break => false,
+        K::Mtc0 => matches!(rd, 0 | 1 | 5 | 6 | 7),
+        K::Mfc0 => match rd {
+            4 | 6 => sys.sp.busy_until == 0 || due + MAX_STEP <= sys.sp.busy_until,
+            rd => rd < 8 || rd & 7 != 4,
+        },
+        _ => true,
+    }
+}
+
+/// More PClocks than any one CPU instruction takes run by `step` (DDIV's 68 is the most; an RCP
+/// read stalls 22).
+const MAX_STEP: u64 = 2 * crate::cpu::block::MAX_COST;
+
 /// `n` bytes of DMEM at `addr`, big-endian, wrapping at 4 KB.
 #[inline]
 fn load(mem: &[u8], addr: u32, n: u32) -> u32 {
@@ -365,5 +599,137 @@ fn store(mem: &mut [u8], addr: u32, v: u32, n: u32) {
         for i in 0..n {
             mem[((addr + i) & 0xFFF) as usize] = (v >> ((n - 1 - i) * 8)) as u8;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The slices' rollback (`Rsp::sync`) fuzzed: random programs run ahead, are paid for in
+    //! random pieces up to a random point, and synced back; the state must be what running the
+    //! same pieces one step at a time gives, and stay so after more time.
+
+    use super::*;
+    use crate::N64;
+    use crate::cart::Cart;
+
+    fn next(x: &mut u64) -> u64 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    }
+
+    /// A random instruction, weighted towards what microcode does: scalar ALU, branches and
+    /// jumps, DMEM loads and stores, vector computes, COP2 moves, LWC2/SWC2, and COP0 reads and
+    /// the local writes (with now and then a DMA or SP_STATUS write or a BREAK, which end a lead;
+    /// no DP writes, which would draw random commands).
+    fn random_op(x: &mut u64) -> u32 {
+        let r = next(x);
+        let (rs, rt, rd) = ((r >> 8) as u32 & 31, (r >> 13) as u32 & 31, (r >> 18) as u32 & 31);
+        let low = (r >> 23) as u32;
+        match r % 20 {
+            0..=3 => {
+                const F: [u32; 14] = [0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B];
+                rs << 21 | rt << 16 | rd << 11 | (low & 31) << 6 | F[(low >> 5) as usize % F.len()]
+            }
+            4..=5 => (0x08 + (low & 7)) << 26 | rs << 21 | rt << 16 | (low >> 3 & 0xFFFF),
+            6..=7 => {
+                // a short branch (BEQ BNE BLEZ BGTZ, or REGIMM's BLTZ BGEZ BLTZAL BGEZAL)
+                let off = (low & 15) as i32 - 8;
+                let op = match low >> 4 & 7 {
+                    0..=3 => (4 + (low >> 4 & 3)) << 26 | rs << 21 | rt << 16,
+                    k => 1 << 26 | rs << 21 | [0, 1, 0x10, 0x11][k as usize - 4] << 16,
+                };
+                op | (off as u32 & 0xFFFF)
+            }
+            8 => (2 + (low & 1)) << 26 | (low >> 1 & 0x3FF),
+            9..=10 => [0x20, 0x21, 0x23, 0x24, 0x25, 0x28, 0x29, 0x2B][(low & 7) as usize] << 26 | rs << 21 | rt << 16 | (low >> 3 & 0xFFFF),
+            11..=13 => 0x12 << 26 | 1 << 25 | (r >> 30) as u32 & 0x01FF_FFFF,
+            14 => 0x12 << 26 | [0, 2, 4, 6][(low & 3) as usize] << 21 | rt << 16 | rd << 11 | (low >> 2 & 15) << 7,
+            15..=17 => {
+                let op = if low & 1 == 0 { 0x32 } else { 0x3A };
+                op << 26 | rs << 21 | rt << 16 | (low >> 1 & 15) << 11 | (low >> 5 & 15) << 7 | (low >> 9 & 0x7F)
+            }
+            18 => mfc0(rt, low & 15),
+            _ => match low % 16 {
+                0 => 0x0D,
+                1 => 0x10 << 26 | 4 << 21 | rt << 16 | ([2, 3, 4][(low >> 4) as usize % 3]) << 11,
+                _ => 0x10 << 26 | 4 << 21 | rt << 16 | [0, 1, 5, 6, 7][(low >> 4) as usize % 5] << 11,
+            },
+        }
+    }
+    fn mfc0(rt: u32, rd: u32) -> u32 {
+        0x10 << 26 | rt << 16 | rd << 11
+    }
+
+    /// A machine with `seed`'s random program in IMEM and random registers and DMEM, the RSP
+    /// running (the CPU never runs: the RSP alone, as `run` gives it time).
+    fn machine(seed: u64) -> N64 {
+        let mut rom = vec![0u8; 0x2000];
+        rom[0] = 0x80;
+        let mut n = N64::new(Cart::new(rom).unwrap(), true);
+        n.set_serial_rdp(true);
+        let mut x = seed | 1;
+        for k in 0..1024 {
+            let w = random_op(&mut x);
+            n.sys.sp.mem[0x1000 + 4 * k..0x1004 + 4 * k].copy_from_slice(&w.to_be_bytes());
+        }
+        for b in n.sys.sp.mem[..0x1000].iter_mut() {
+            *b = next(&mut x) as u8;
+        }
+        for r in n.rsp.r.iter_mut() {
+            *r = next(&mut x) as u32;
+        }
+        for v in n.rsp.vu.v.iter_mut().flatten() {
+            *v = next(&mut x) as u16;
+        }
+        n.sys.sp.imem_clean = false;
+        n.sys.sp.pc = (next(&mut x) as u32 & 0x3FF) << 2;
+        n.sys.sp.status &= !SP_HALTED;
+        n
+    }
+
+    fn state(n: &N64) -> impl PartialEq + std::fmt::Debug {
+        let (r, s) = (&n.rsp, &n.sys.sp);
+        (
+            (r.r, r.branch, r.vu.clone(), r.retired, r.debt),
+            (s.pc, s.status, s.mem_addr_next, s.dram_addr_next, s.semaphore, s.busy_until, n.sys.dp.end, n.sys.mi.intr),
+            s.mem.clone(),
+        )
+    }
+
+    #[test]
+    fn a_lead_syncs_back_to_any_point() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let (mut leads, mut long) = (0, 0);
+        for case in 0..400 {
+            let seed = next(&mut x);
+            let (mut a, mut b) = (machine(seed), machine(seed));
+            let budget = next(&mut x) % 3000 + 1;
+            a.rsp.run_ahead(&mut a.sys, budget);
+            let lead = a.rsp.ahead;
+            leads += (lead > 0) as u32;
+            long += (lead > 100) as u32;
+            // pay for part of it (or all, or past it) in random pieces, then sync
+            let mut pay = next(&mut x) % (budget + 20);
+            while pay > 0 {
+                let c = (next(&mut x) % 40 + 1).min(pay);
+                a.rsp.run(&mut a.sys, c as u32);
+                b.rsp.run(&mut b.sys, c as u32);
+                pay -= c;
+            }
+            a.rsp.sync(&mut a.sys);
+            assert_eq!(a.rsp.ahead, 0);
+            assert_eq!(state(&a), state(&b), "case {case}: seed {seed:x}, budget {budget}, lead {lead}");
+            // and on from there, ahead again
+            if a.sys.sp.status & SP_HALTED == 0 {
+                a.rsp.run_ahead(&mut a.sys, 500);
+            }
+            a.rsp.run(&mut a.sys, 333);
+            b.rsp.run(&mut b.sys, 333);
+            a.rsp.sync(&mut a.sys);
+            assert_eq!(state(&a), state(&b), "case {case}, after: seed {seed:x}");
+        }
+        assert!(leads > 300 && long > 50, "{leads} leads, {long} over 100 steps");
     }
 }

@@ -93,9 +93,22 @@ fn main() {
         // The real loop (`run_frame`, idle fast path included): per-field stepped and idle counts.
         for f in from..to {
             let (r0, i0, b0) = (n64.cpu.retired, n64.cpu.idle_retired, n64.cpu.block_retired);
+            let (s0, l0) = (n64.rsp.retired, n64.rsp.lead_stats);
             feed(&mut n64);
             n64.run_frame();
-            println!("field {f}: block {} stepped {} idle {} pc {:08x} sp_status {:08x}", n64.cpu.block_retired - b0, n64.cpu.retired - r0 - (n64.cpu.idle_retired - i0), n64.cpu.idle_retired - i0, n64.cpu.pc as u32, n64.sys.sp.status);
+            let l = n64.rsp.lead_stats;
+            println!(
+                "field {f}: block {} stepped {} idle {} rsp {} leads {} ahead {} syncs {} pc {:08x} sp_status {:08x}",
+                n64.cpu.block_retired - b0,
+                n64.cpu.retired - r0 - (n64.cpu.idle_retired - i0),
+                n64.cpu.idle_retired - i0,
+                n64.rsp.retired - s0,
+                l[0] - l0[0],
+                l[1] - l0[1],
+                l[2] - l0[2],
+                n64.cpu.pc as u32,
+                n64.sys.sp.status
+            );
         }
         return;
     }

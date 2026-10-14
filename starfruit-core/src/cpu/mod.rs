@@ -394,6 +394,56 @@ impl Cpu {
         p + 8 <= 0x03F0_0000 && (beq_self || j_self) && slot == 0
     }
 
+    /// Whether the next instruction might read DMEM, IMEM or SP_PC, or write anything of the SP's
+    /// or the DP's: before `N64::step` runs it while the RSP is ahead (`Rsp::sync`). True when
+    /// that cannot be told cheaply (the word not in plain RDRAM, an address the TLB does not map
+    /// now). It reads the semaphore (and DMA_BUSY beside it) too; reads of the SP's other
+    /// registers and the DP's are fine (`rsp::local`).
+    pub fn may_touch_rsp<B: Bus>(&self, bus: &B) -> bool {
+        let pc = self.pc;
+        if pc & 3 != 0 || self.cop0.reverse_endian() {
+            return true;
+        }
+        let Some(p) = self.peek_paddr(pc, false) else { return true };
+        let Some(w) = bus.ram_bytes(p, 4) else { return true };
+        let op = u32::from_be_bytes(w.try_into().unwrap());
+        let o = op >> 26;
+        // loads 20h-27h, 30h-37h; stores 28h-2Eh, 38h-3Fh; CACHE (2Fh) reaches no device
+        if o < 0x20 || o == 0x2F {
+            return false;
+        }
+        let va = self.r[((op >> 21) & 31) as usize].wrapping_add(sext16(op & 0xFFFF));
+        let store = matches!(o, 0x28..=0x2E | 0x38..=0x3F);
+        let Some(a) = self.peek_paddr(va, store) else { return true };
+        let a = a & !7;
+        if store {
+            (0x0400_0000..0x0410_0020).contains(&a)
+        } else {
+            (0x0400_0000..0x0404_0000).contains(&a) || a == 0x0404_0018 || (0x0408_0000..0x0410_0000).contains(&a)
+        }
+    }
+
+    /// The physical address `va` translates to now, without side effects, for a 32-bit
+    /// (sign-extended) address: KSEG0/KSEG1 in kernel mode, else the TLB. None when it would not
+    /// translate (a miss, an invalid or clean page, an address error) or is not 32-bit.
+    fn peek_paddr(&self, va: u64, store: bool) -> Option<u32> {
+        if va != sx32(va) {
+            return None;
+        }
+        let mode = self.cop0.mode();
+        let v = va as u32;
+        if mode == 0 && v >> 30 == 2 {
+            return Some(v & 0x1FFF_FFFF);
+        }
+        if mode != 0 && v >= 0x8000_0000 {
+            return None;
+        }
+        match self.tlb.translate(va, self.cop0.asid(), store) {
+            Lookup::Hit { paddr, .. } => Some(paddr),
+            _ => None,
+        }
+    }
+
     /// Whether the instruction at `pc` may be part of a fixed-point loop (`N64::spin`): fetched
     /// from plain RDRAM through the cached fetch page, and one of the integer ALU, compare,
     /// LUI and branch instructions (never a branch-and-link, a trap-on-overflow or a jump), or a

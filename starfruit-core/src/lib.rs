@@ -65,6 +65,9 @@ pub struct N64 {
     /// The reference interpreter: no fetch-page cache, no idle fast path, the RDP serial. Every
     /// gate holds in both modes with the same hashes (`STARFRUIT_INTERPRETER=reference` at `new`).
     reference: bool,
+    /// With the RSP running, the block executor runs it in slices (`block`); false runs it
+    /// after each CPU instruction instead, as `step` does (`STARFRUIT_RSP_SLICES=0`).
+    slices: bool,
 }
 
 impl N64 {
@@ -79,13 +82,16 @@ impl N64 {
         sys.set_rdp_threaded(!serial_rdp);
         let mut rsp = Rsp::default();
         boot::rsp_hle(&mut rsp, &sys.cart);
-        N64 { cpu, rsp, sys, frames: 0, reference }
+        rsp.check = std::env::var("STARFRUIT_RSP_CHECK").is_ok_and(|v| v == "1");
+        let slices = !std::env::var("STARFRUIT_RSP_SLICES").is_ok_and(|v| v == "0");
+        N64 { cpu, rsp, sys, frames: 0, reference, slices }
     }
 
     /// The machine as a save state: bincode of the CPU, RSP, System and field count (not the
     /// cartridge: a state belongs to its game, and `load_state` keeps the one running).
     #[cfg(feature = "savestate")]
     pub fn save_state(&self) -> Vec<u8> {
+        debug_assert_eq!(self.rsp.ahead, 0, "a field ends with the RSP synced");
         bincode::serialize(&(&self.cpu, &self.rsp, &self.sys, self.frames)).expect("serialising the machine")
     }
 
@@ -109,7 +115,9 @@ impl N64 {
         cpu.cached = !self.reference;
         sys.set_rdp_threaded(self.sys.rdp.threaded);
         self.cpu = cpu;
+        let check = self.rsp.check;
         self.rsp = rsp;
+        self.rsp.check = check;
         // The old System drops here, stopping its RDP worker before its RDRAM goes.
         self.sys = sys;
         self.frames = frames;
@@ -197,6 +205,12 @@ impl N64 {
         self.sys.set_rdp_threaded(!on);
     }
 
+    /// Runs the RSP in slices with the block executor (true, the default) or after each CPU
+    /// instruction (`STARFRUIT_RSP_SLICES=0`), at a field's end.
+    pub fn set_rsp_slices(&mut self, on: bool) {
+        self.slices = on;
+    }
+
     /// Runs the RDP on the emulation thread (true) or its worker thread, keeping the CPU's mode
     /// (`starfruit --serial`).
     pub fn set_serial_rdp(&mut self, on: bool) {
@@ -226,6 +240,8 @@ impl N64 {
             }
             self.step();
         }
+        // A field's end is exact: no RSP steps run ahead of their time.
+        self.rsp.sync(&mut self.sys);
         self.frames += 1;
     }
 
@@ -345,13 +361,36 @@ impl N64 {
     /// interrupt line, the next event (an SP DMA's end, say), started an SP DMA (which writes
     /// RDRAM at once) or moved the DP's command registers (the RDP may write RDRAM): what the CPU
     /// sees next is then up to `step`. Returns false when it ran nothing.
+    ///
+    /// That is the fallback (`STARFRUIT_RSP_SLICES=0`); by default the RSP runs in slices
+    /// instead (`rsp` module). It first runs ahead (`Rsp::run_ahead`) through its local
+    /// instructions due within the budget, which no CPU instruction in a block can see or
+    /// affect (a block stops before any access but to plain RDRAM; the RSP touches RDRAM only
+    /// through an SP DMA, which copies at once when the RSP's COP0 write starts it, and the RDP's
+    /// command list over the XBUS is read from DMEM at once when its END is written, both
+    /// non-local), and the CPU then runs until its next non-local instruction is due: what the
+    /// per-instruction protocol does, in two loops. `run` executes that instruction after the
+    /// CPU instruction that reached its time, with the machine's time where `step` would have
+    /// it. A block that stops sooner leaves the RSP ahead, which later time pays for; `step`
+    /// syncs before a CPU instruction that might see the difference.
     fn block(&mut self, limit: u64) -> bool {
         let now = self.sys.cycles;
         let budget = (self.sys.next_event().saturating_sub(now + 1))
             .min(limit.saturating_sub(now))
             .min(self.cpu.cop0.pclocks_before_compare());
         if self.sys.sp.status & SP_HALTED != 0 {
-            return self.cpu.run_block(&mut self.sys, budget, None) > 0;
+            return self.cpu.run_block(&mut self.sys, budget, u64::MAX, None) > 0;
+        }
+        if self.slices {
+            // The run ahead is bounded by the budget, so nothing it reads can change before the
+            // CPU catches up: the budget stops short of every timed event.
+            let target = self.rsp.run_ahead(&mut self.sys, budget);
+            let spent = self.cpu.run_block(&mut self.sys, budget, target, None);
+            if spent == 0 {
+                return false;
+            }
+            self.rsp.run(&mut self.sys, spent as u32);
+            return true;
         }
         let rsp = &mut self.rsp;
         let mut watch = |sys: &mut System, n: u32| {
@@ -360,12 +399,18 @@ impl N64 {
             rsp.run(sys, n);
             seen(sys) == before
         };
-        self.cpu.run_block(&mut self.sys, budget, Some(&mut watch)) > 0
+        self.cpu.run_block(&mut self.sys, budget, u64::MAX, Some(&mut watch)) > 0
     }
 
-    /// One CPU instruction, then the RSP for the time it took.
+    /// One CPU instruction, then the RSP for the time it took. With the RSP ahead of its time
+    /// (`block`), it syncs first if the instruction might read what the lead changed or change
+    /// what the lead read (`Cpu::may_touch_rsp`). The timed events it may run change nothing a
+    /// lead reads (`rsp::local`: the SP's DMA bits are not local while a DMA is in flight).
     #[inline]
     pub fn step(&mut self) {
+        if self.rsp.ahead > 0 && self.cpu.may_touch_rsp(&self.sys) {
+            self.rsp.sync(&mut self.sys);
+        }
         let before = self.sys.cycles;
         self.cpu.step(&mut self.sys);
         let spent = (self.sys.cycles - before) as u32;
@@ -654,5 +699,440 @@ mod spin_tests {
         let (skipped, laps) = lockstep(&store, 12);
         assert_eq!(skipped, 0);
         assert!(laps >= 3);
+    }
+}
+
+#[cfg(test)]
+mod slice_tests {
+    //! The RSP's slices (`N64::block`, the `rsp` module) against the per-instruction protocol
+    //! (`STARFRUIT_RSP_SLICES=0`) and the reference interpreter, field by field, on synthetic
+    //! programs where the CPU and the RSP meet: an SP DMA while the CPU stores to the RDRAM it
+    //! reads, BREAK interrupting the CPU, the CPU writing SP_STATUS (signals, halt) and reading
+    //! DMEM and SP_PC (which syncs a lead back), and the semaphore taken in turn by both. The
+    //! slices machine runs in `check` mode, every lead replayed and compared.
+
+    use super::*;
+    use crate::system::{SP_INTBREAK, intr};
+    use std::collections::HashMap;
+
+    const ZERO: u32 = 0;
+    const V0: u32 = 2;
+    const T0: u32 = 8;
+    const T1: u32 = 9;
+    const T2: u32 = 10;
+    const T3: u32 = 11;
+    const T4: u32 = 12;
+    const T5: u32 = 13;
+    const T6: u32 = 14;
+    const T7: u32 = 15;
+    const S0: u32 = 16;
+    const S1: u32 = 17;
+    const S2: u32 = 18;
+    const T8: u32 = 24;
+    const T9: u32 = 25;
+    const K0: u32 = 26;
+    const K1: u32 = 27;
+
+    fn i(op: u32, rs: u32, rt: u32, imm: i32) -> u32 {
+        op << 26 | rs << 21 | rt << 16 | (imm as u32 & 0xFFFF)
+    }
+    fn addu(rd: u32, rs: u32, rt: u32) -> u32 {
+        rs << 21 | rt << 16 | rd << 11 | 0x21
+    }
+    fn lui(rt: u32, imm: u32) -> u32 {
+        i(0x0F, 0, rt, imm as i32)
+    }
+    fn addiu(rt: u32, rs: u32, imm: i32) -> u32 {
+        i(0x09, rs, rt, imm)
+    }
+    fn andi(rt: u32, rs: u32, imm: u32) -> u32 {
+        i(0x0C, rs, rt, imm as i32)
+    }
+    fn ori(rt: u32, rs: u32, imm: u32) -> u32 {
+        i(0x0D, rs, rt, imm as i32)
+    }
+    fn lw(rt: u32, off: i32, base: u32) -> u32 {
+        i(0x23, base, rt, off)
+    }
+    fn sw(rt: u32, off: i32, base: u32) -> u32 {
+        i(0x2B, base, rt, off)
+    }
+    fn mfc0(rt: u32, rd: u32) -> u32 {
+        0x10 << 26 | rt << 16 | rd << 11
+    }
+    fn mtc0(rt: u32, rd: u32) -> u32 {
+        0x10 << 26 | 4 << 21 | rt << 16 | rd << 11
+    }
+    /// LQV / SQV vt[0], off(base) (off in bytes, a multiple of 16).
+    fn lqv(vt: u32, off: i32, base: u32) -> u32 {
+        0x32 << 26 | base << 21 | vt << 16 | 4 << 11 | ((off / 16) as u32 & 0x7F)
+    }
+    fn sqv(vt: u32, off: i32, base: u32) -> u32 {
+        0x3A << 26 | base << 21 | vt << 16 | 4 << 11 | ((off / 16) as u32 & 0x7F)
+    }
+    /// VADD vd, vs, vt (whole register).
+    fn vadd(vd: u32, vs: u32, vt: u32) -> u32 {
+        0x12 << 26 | 1 << 25 | vt << 16 | vs << 11 | vd << 6 | 0x10
+    }
+    const NOP: u32 = 0;
+    const BREAK: u32 = 0x0D;
+    const ERET: u32 = 0x4200_0018;
+
+    /// A word, a branch to a label (the word without its offset), a jump to a label, or a label.
+    enum W {
+        Op(u32),
+        B(u32, &'static str),
+        J(&'static str),
+        L(&'static str),
+    }
+    use W::*;
+    fn beq(rs: u32, rt: u32, l: &'static str) -> W {
+        B(i(0x04, rs, rt, 0), l)
+    }
+    fn bne(rs: u32, rt: u32, l: &'static str) -> W {
+        B(i(0x05, rs, rt, 0), l)
+    }
+
+    /// The words, with branches and jumps resolved (the first word at `base`).
+    fn asm(ws: &[W], base: u32) -> Vec<u32> {
+        let mut at = HashMap::new();
+        let mut n = 0i32;
+        for w in ws {
+            match w {
+                L(l) => {
+                    at.insert(*l, n);
+                }
+                _ => n += 1,
+            }
+        }
+        let mut out = vec![];
+        for w in ws {
+            let k = out.len() as i32;
+            match w {
+                Op(x) => out.push(*x),
+                B(x, l) => out.push(x | ((at[l] - k - 1) as u32 & 0xFFFF)),
+                J(l) => out.push(2 << 26 | ((base + 4 * at[l] as u32) >> 2 & 0x03FF_FFFF)),
+                L(_) => {}
+            }
+        }
+        out
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Mode {
+        Slices,
+        Hook,
+        Reference,
+    }
+
+    /// The CPU program's start (KSEG0; after the 2-word prologue that sets v0 = 80200000h).
+    const START: u32 = 0x8010_0000;
+
+    /// A machine in `mode` running `cpu` from START (interrupts off unless `irq`), the
+    /// exception handler `handler` at 80000180h, and `rsp` from IMEM 0, not halted.
+    fn machine(cpu: &[W], handler: &[u32], rsp: &[W], irq: bool, mode: Mode) -> N64 {
+        let mut rom = vec![0u8; 0x2000];
+        rom[0] = 0x80;
+        let mut n64 = N64::new(Cart::new(rom).unwrap(), true);
+        n64.set_reference(mode == Mode::Reference);
+        n64.set_rsp_slices(mode == Mode::Slices);
+        n64.rsp.check = mode == Mode::Slices;
+        let mut prog = vec![lui(V0, 0x8020), NOP];
+        prog.extend(asm(cpu, START + 8));
+        let mem = &mut n64.sys.rdram.mem;
+        for (at, code) in [(0x180usize, handler), (0x10_0000, &prog[..])] {
+            for (k, w) in code.iter().enumerate() {
+                mem[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_be_bytes());
+            }
+        }
+        mem[0x20_0000..0x20_0200].fill(0);
+        n64.sys.rdram.plain = true;
+        for (k, w) in asm(rsp, 0).iter().enumerate() {
+            n64.sys.sp.mem[0x1000 + 4 * k..0x1004 + 4 * k].copy_from_slice(&w.to_be_bytes());
+        }
+        n64.sys.sp.mem[..0x1000].fill(0);
+        n64.sys.sp.imem_clean = false;
+        n64.sys.sp.pc = 0;
+        n64.sys.sp.status &= !SP_HALTED;
+        n64.rsp.r = [0; 32];
+        n64.cpu.jump(START as i32 as i64 as u64);
+        n64.cpu.cop0.cause = 0;
+        // IM2 (the MI) and IE, or nothing; kernel, 32-bit, BEV clear
+        n64.cpu.cop0.status = if irq { 1 << 10 | 1 } else { 0 };
+        n64
+    }
+
+    /// The state compared field by field.
+    fn state(n: &N64) -> impl PartialEq + std::fmt::Debug {
+        let s = &n.sys;
+        (
+            (n.cpu.r, n.cpu.pc, n.cpu.retired, n.cpu.cop0.count, n.cpu.cop0.cause, s.cycles),
+            (n.rsp.r, n.rsp.vu.clone(), n.rsp.retired, s.sp.pc, s.sp.status, s.sp.semaphore, s.mi.intr),
+            (s.sp.mem[..0x1000].to_vec(), s.rdram.mem[0x20_0000..0x20_0200].to_vec()),
+        )
+    }
+
+    /// Runs the three modes `fields` fields and compares them after each; returns the slices
+    /// machine.
+    fn lockstep(cpu: &[W], handler: &[u32], rsp: &[W], irq: bool, setup: impl Fn(&mut N64), fields: u32) -> N64 {
+        let mut m = [Mode::Slices, Mode::Hook, Mode::Reference].map(|mode| {
+            let mut n = machine(cpu, handler, rsp, irq, mode);
+            setup(&mut n);
+            n
+        });
+        for f in 0..fields {
+            for n in m.iter_mut() {
+                n.run_frame();
+                assert_eq!(n.rsp.ahead, 0);
+            }
+            assert_eq!(state(&m[0]), state(&m[2]), "slices against the reference, field {f}");
+            assert_eq!(state(&m[1]), state(&m[2]), "per-instruction against the reference, field {f}");
+        }
+        let [slices, ..] = m;
+        assert!(slices.rsp.lead_stats[1] > slices.rsp.retired / 4, "steps ran ahead: {:?} of {}", slices.rsp.lead_stats, slices.rsp.retired);
+        slices
+    }
+
+    /// The CPU stores a count to RDRAM 200000h and adds up RDRAM 200100h without pause, reading
+    /// MI_VERSION too (an RCP read: stepped, and 23 PClocks, so it may end past a DMA's end
+    /// while the RSP is ahead); the RSP, after a delay that changes every lap, DMAs 200000h into
+    /// DMEM, adds its lap and DMAs the sum back to 200100h, polling DMA_BUSY in between. Every
+    /// DMA reads what the CPU stored by exactly that time, the CPU sees each write-back from
+    /// exactly when it lands, and every poll reads busy exactly until the DMA's end.
+    #[test]
+    fn a_dma_meets_the_cpu_stores_exactly() {
+        let cpu = [
+            Op(lui(T6, 0xA430)),
+            L("loop"),
+            Op(addiu(S0, S0, 1)),
+            Op(sw(S0, 0, V0)),
+            Op(lw(T7, 0x100, V0)),
+            Op(addu(S1, S1, T7)),
+            Op(lw(T8, 4, T6)),
+            J("loop"),
+            Op(NOP),
+        ];
+        let rsp = [
+            L("lap"),
+            Op(addiu(5, 5, 1)),
+            Op(andi(4, 5, 63)),
+            Op(addiu(4, 4, 20)),
+            Op(lqv(1, 0, 0)),
+            L("delay"),
+            Op(vadd(2, 2, 1)),
+            Op(addiu(4, 4, -1)),
+            bne(4, 0, "delay"),
+            Op(addu(6, 6, 5)),
+            Op(sqv(2, 0x30, 0)),
+            Op(mtc0(0, 0)),
+            Op(lui(1, 0x0020)),
+            Op(mtc0(1, 1)),
+            Op(addiu(2, 0, 7)),
+            Op(mtc0(2, 2)), // RD_LEN: RDRAM 200000h -> DMEM 0, 8 bytes
+            L("wait1"),
+            Op(mfc0(3, 6)),
+            bne(3, 0, "wait1"),
+            Op(NOP),
+            Op(lw(7, 0, 0)),
+            Op(addu(7, 7, 5)),
+            Op(sw(7, 8, 0)),
+            Op(addiu(1, 0, 8)),
+            Op(mtc0(1, 0)),
+            Op(lui(1, 0x0020)),
+            Op(ori(1, 1, 0x100)),
+            Op(mtc0(1, 1)),
+            Op(mtc0(2, 3)), // WR_LEN: DMEM 8 -> RDRAM 200100h
+            L("wait2"),
+            Op(mfc0(3, 6)),
+            bne(3, 0, "wait2"),
+            Op(NOP),
+            J("lap"),
+            Op(NOP),
+        ];
+        let n = lockstep(&cpu, &[], &rsp, false, |_| {}, 4);
+        assert!(n.rsp.r[5] > 1000 && n.cpu.r[S1 as usize] != 0, "laps {} sum {:x}", n.rsp.r[5], n.cpu.r[S1 as usize]);
+    }
+
+    /// The RSP counts down a delay that changes every lap, stores its lap in DMEM and BREAKs
+    /// with INTBREAK set: the CPU takes the SP interrupt where the reference does, and its
+    /// handler restarts the RSP (clearing halt, broke and the interrupt in one SP_STATUS
+    /// write). The CPU's main loop counts and adds up the DMEM word now and then (a read that
+    /// syncs a lead).
+    #[test]
+    fn break_interrupts_the_cpu_exactly() {
+        let cpu = [
+            Op(lui(T2, 0xA400)),
+            L("loop"),
+            Op(addiu(T9, ZERO, 37)),
+            L("count"),
+            Op(addiu(T9, T9, -1)),
+            bne(T9, ZERO, "count"),
+            Op(addiu(S0, S0, 1)),
+            Op(lw(T7, 0, T2)),
+            Op(addu(S1, S1, T7)),
+            J("loop"),
+            Op(NOP),
+        ];
+        let handler = [
+            lui(K0, 0xA404),
+            addiu(K1, ZERO, 0x0D), // clear halt, broke, the SP interrupt
+            sw(K1, 0x10, K0),
+            addiu(S2, S2, 1),
+            ERET,
+        ];
+        let rsp = [
+            L("lap"),
+            Op(addiu(5, 5, 1)),
+            Op(andi(4, 5, 127)),
+            Op(addiu(4, 4, 50)),
+            L("delay"),
+            Op(addiu(4, 4, -1)),
+            bne(4, 0, "delay"),
+            Op(NOP),
+            Op(sw(5, 0, 0)),
+            Op(BREAK),
+            J("lap"),
+            Op(NOP),
+        ];
+        let setup = |n: &mut N64| {
+            n.sys.sp.status |= SP_INTBREAK;
+            n.sys.mi.mask = intr::SP;
+        };
+        let n = lockstep(&cpu, &handler, &rsp, true, setup, 4);
+        assert!(n.cpu.r[S2 as usize] > 1000, "interrupts taken: {}", n.cpu.r[S2 as usize]);
+    }
+
+    /// The CPU sets and clears signal 0 on alternate laps, halts and restarts the RSP every 32nd,
+    /// and adds up a DMEM word and SP_PC (reads that sync a lead back); the RSP adds up signal
+    /// 0 from SP_STATUS into DMEM, with vector work in between.
+    #[test]
+    fn cpu_signals_halts_and_reads_meet_the_rsp_exactly() {
+        let cpu = [
+            Op(lui(T2, 0xA404)),
+            Op(addiu(T3, ZERO, 0x400)), // set signal 0
+            Op(addiu(T4, ZERO, 0x200)), // clear signal 0
+            Op(lui(T6, 0xA408)),
+            L("loop"),
+            Op(addiu(S0, S0, 1)),
+            Op(andi(T5, S0, 1)),
+            beq(T5, ZERO, "even"),
+            Op(NOP),
+            Op(sw(T3, 0x10, T2)),
+            L("even"),
+            Op(andi(T5, S0, 2)),
+            bne(T5, ZERO, "keep"),
+            Op(NOP),
+            Op(sw(T4, 0x10, T2)),
+            L("keep"),
+            Op(andi(T5, S0, 31)),
+            bne(T5, ZERO, "run"),
+            Op(NOP),
+            Op(addiu(T5, ZERO, 2)), // set halt
+            Op(sw(T5, 0x10, T2)),
+            Op(addiu(T5, ZERO, 1)), // clear halt
+            Op(sw(T5, 0x10, T2)),
+            L("run"),
+            Op(lui(T7, 0xA400)),
+            Op(lw(T8, 0x10, T7)),
+            Op(addu(S1, S1, T8)),
+            Op(lw(T8, 0, T6)), // SP_PC
+            Op(addu(S2, S2, T8)),
+            Op(addiu(T9, ZERO, 40)),
+            L("count"),
+            Op(addiu(T9, T9, -1)),
+            bne(T9, ZERO, "count"),
+            Op(NOP),
+            J("loop"),
+            Op(NOP),
+        ];
+        let rsp = [
+            L("lap"),
+            Op(mfc0(1, 4)),
+            Op(andi(1, 1, 0x80)), // signal 0 is SP_STATUS bit 7
+            Op(addu(2, 2, 1)),
+            Op(sw(2, 0x10, 0)),
+            Op(lqv(1, 0, 0)),
+            Op(vadd(2, 2, 1)),
+            Op(sqv(2, 0x20, 0)),
+            Op(addiu(3, 3, 1)),
+            J("lap"),
+            Op(NOP),
+        ];
+        let n = lockstep(&cpu, &[], &rsp, false, |_| {}, 4);
+        assert!(n.rsp.r[2] != 0 && n.cpu.r[S1 as usize] != 0, "signals seen {:x}", n.rsp.r[2]);
+        assert!(n.rsp.lead_stats[2] > 100, "leads synced back: {:?}", n.rsp.lead_stats);
+    }
+
+    /// The CPU and the RSP each take the semaphore, add one to the same DMEM word and release
+    /// it: no increment is lost, and every acquisition lands where the reference has it.
+    #[test]
+    fn the_semaphore_is_taken_in_turn_exactly() {
+        let cpu = [
+            Op(lui(T2, 0xA404)),
+            Op(lui(T3, 0xA400)),
+            L("acquire"),
+            Op(lw(T0, 0x1C, T2)),
+            bne(T0, ZERO, "acquire"),
+            Op(NOP),
+            Op(lw(T1, 0x40, T3)),
+            Op(addiu(T1, T1, 1)),
+            Op(sw(T1, 0x40, T3)),
+            Op(addiu(S0, S0, 1)),
+            Op(sw(ZERO, 0x1C, T2)), // release
+            Op(addiu(T9, ZERO, 25)),
+            L("count"),
+            Op(addiu(T9, T9, -1)),
+            bne(T9, ZERO, "count"),
+            Op(NOP),
+            J("acquire"),
+            Op(NOP),
+        ];
+        let rsp = [
+            L("acquire"),
+            Op(mfc0(1, 7)),
+            bne(1, 0, "acquire"),
+            Op(NOP),
+            Op(lw(2, 0x40, 0)),
+            Op(addiu(2, 2, 1)),
+            Op(sw(2, 0x40, 0)),
+            Op(addiu(3, 3, 1)),
+            Op(mtc0(0, 7)), // release
+            Op(addiu(4, 0, 30)),
+            L("delay"),
+            Op(addiu(4, 4, -1)),
+            bne(4, 0, "delay"),
+            Op(NOP),
+            J("acquire"),
+            Op(NOP),
+        ];
+        let n = lockstep(&cpu, &[], &rsp, false, |_| {}, 4);
+        let word = u32::from_be_bytes(n.sys.sp.mem[0x40..0x44].try_into().unwrap());
+        let (cpu_laps, rsp_laps) = (n.cpu.r[S0 as usize] as u32, n.rsp.r[3]);
+        assert!(cpu_laps > 1000 && rsp_laps > 1000, "laps {cpu_laps} {rsp_laps}");
+        // a lap may be inside its critical section at the field's end
+        assert!(word.wrapping_sub(cpu_laps.wrapping_add(rsp_laps)) <= 1, "{word} against {cpu_laps} + {rsp_laps}");
+    }
+
+    /// The RDP reads a command list over the XBUS from DMEM when its END is written, all of it
+    /// at once (`System::dp_run`): what DMEM holds after the push does not matter. The slices
+    /// rely on it: the DP's END write is the RSP's last word on the list.
+    #[test]
+    fn xbus_reads_dmem_at_the_push() {
+        let mut rom = vec![0u8; 0x2000];
+        rom[0] = 0x80;
+        let mut n64 = N64::new(Cart::new(rom).unwrap(), true);
+        n64.set_serial_rdp(true);
+        let sys = &mut n64.sys;
+        // Sync Full is 29h: a list of NOPs then one Sync Full, raising the DP interrupt
+        sys.sp.mem[..0x100].fill(0);
+        sys.sp.mem[0x18] = 0x29;
+        sys.mi.intr = 0;
+        sys.rsp_cop0_write(11, 1 << 1); // set XBUS
+        sys.rsp_cop0_write(8, 0);
+        sys.rsp_cop0_write(9, 0x20);
+        assert_eq!((sys.dp.current, sys.dp.end), (0x20, 0x20), "the whole list was read at the push");
+        assert!(sys.mi.intr & intr::DP != 0, "the Sync Full ran at the push");
+        sys.sp.mem[..0x100].fill(0xFF);
+        assert_eq!(sys.dp.current, 0x20);
     }
 }

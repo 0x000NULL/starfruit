@@ -28,7 +28,7 @@ const BROADCAST: [[usize; 8]; 16] = {
     t
 };
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "savestate", derive(serde::Serialize, serde::Deserialize))]
 pub struct Vu {
     pub v: [[u16; 8]; 32],

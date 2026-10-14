@@ -815,7 +815,9 @@ impl System {
     }
 
     /// Feeds the RDP the command words from CURRENT to END (RDRAM, or DMEM over the XBUS, which
-    /// wraps at 4 KB), unless frozen.
+    /// wraps at 4 KB), unless frozen. All of them at once, at the write that moves END: a command
+    /// list in DMEM is copied as it is pushed, so DMEM may change right after (the RSP's slices rely
+    /// on it, `rsp` module; `xbus_reads_dmem_at_the_push` in lib.rs).
     fn dp_run(&mut self) {
         if self.dp.status & dpc::FREEZE != 0 {
             return;
@@ -869,7 +871,9 @@ impl System {
         }
     }
 
-    /// SP DMA: RDLEN (`to_rdram` false) copies RDRAM into DMEM/IMEM, WRLEN the other way.
+    /// SP DMA: RDLEN (`to_rdram` false) copies RDRAM into DMEM/IMEM, WRLEN the other way. The
+    /// copy is instant, at the register write (the RSP's MTC0 or a CPU store): only the busy bits
+    /// are timed (`busy_until`, an event). The RSP's slices rely on it (`rsp` module).
     fn sp_dma(&mut self, len_reg: u32, to_rdram: bool) {
         let len = ((len_reg & 0xFFF) | 7) + 1;
         let count = ((len_reg >> 12) & 0xFF) + 1;

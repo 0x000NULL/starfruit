@@ -107,9 +107,16 @@ impl Cpu {
 
     /// Runs blocks from `pc` within `budget` PClocks (see the module), one after another while
     /// control stays on the fetch page and no fast path's hint is reached (`N64::idle`,
-    /// `N64::spin`). Returns the PClocks run, already added to the machine's time; 0 when it ran
-    /// nothing (`step` runs the instruction).
-    pub fn run_block<B: Bus>(&mut self, bus: &mut B, budget: u64, mut hook: Option<&mut dyn FnMut(&mut B, u32) -> bool>) -> u64 {
+    /// `N64::spin`), stopping too as soon as `target` PClocks have run (the RSP's next non-local
+    /// instruction is due: `N64::block`). Returns the PClocks run, already added to the machine's
+    /// time; 0 when it ran nothing (`step` runs the instruction).
+    pub fn run_block<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        budget: u64,
+        target: u64,
+        mut hook: Option<&mut dyn FnMut(&mut B, u32) -> bool>,
+    ) -> u64 {
         let mut f = self.fetch_page;
         if !(self.cached
             && self.cop0.status == f.status
@@ -146,6 +153,7 @@ impl Cpu {
                 || pc >> 12 != f.vpage
                 || (k > 0 && (pc == self.idle_hint || (pc == self.spin_hint && !self.spin_tried)))
                 || spent + MAX_COST > budget
+                || spent >= target
             {
                 break;
             }
@@ -158,7 +166,7 @@ impl Cpu {
                 sets[set] = build(bus, paddr);
             }
             let before = k;
-            let go_on = self.run_cached(bus, &sets[set], budget, &mut k, &mut spent, &mut hook);
+            let go_on = self.run_cached(bus, &sets[set], budget, target, &mut k, &mut spent, &mut hook);
             if !go_on || k == before {
                 break;
             }
@@ -186,6 +194,7 @@ impl Cpu {
         bus: &mut B,
         b: &Block,
         budget: u64,
+        target: u64,
         k: &mut u64,
         spent: &mut u64,
         hook: &mut Option<&mut dyn FnMut(&mut B, u32) -> bool>,
@@ -197,7 +206,7 @@ impl Cpu {
             if self.pc != pc.wrapping_add(4 * i as u64) {
                 return true;
             }
-            if *spent + MAX_COST > budget {
+            if *spent + MAX_COST > budget || *spent >= target {
                 return false;
             }
             let op = b.words[i];
