@@ -482,6 +482,9 @@ impl System {
     }
 
     fn rdram_write(&mut self, addr: u32, value: u64, size: Size) {
+        if self.mi.mode & 0x80 != 0 {
+            return self.rdram_repeat_write(addr, value, size);
+        }
         let n = size as usize;
         let slot =
             if self.rdram.plain { ((addr as usize) + n <= self.rdram.mem.len()).then_some(addr as usize) } else { self.rdram.slot(addr) };
@@ -490,6 +493,32 @@ impl System {
             for (i, b) in self.rdram.mem[a..a + n].iter_mut().enumerate() {
                 *b = (value >> ((n - 1 - i) * 8)) as u8;
             }
+        }
+    }
+
+    /// The CPU's next RDRAM write in MI repeat mode (MI_MODE bit 7, set by bit 8 with the length
+    /// - 1 in bits 0-6; one write, then the mode clears). The store's bus word (32 bits as the
+    /// CPU puts it on the bus, the whole register shifted into the byte's or halfword's lane; 64
+    /// for SD) fills `[addr, (addr & !7) + length)`, wrapping inside the 2 KiB RDRAM page; bytes
+    /// before `addr` keep their value. nemu64-test's `MI Repeat:` tests (SB, SH, SW, SD,
+    /// Wrap2KiB) fix these rules.
+    fn rdram_repeat_write(&mut self, addr: u32, value: u64, size: Size) {
+        self.mi.mode &= !0x80;
+        let len = (self.mi.mode & 0x7F) + 1;
+        let lane = 8 * (addr & 3);
+        let word = match size {
+            Size::Byte => (value as u32) << (24 - lane),
+            Size::Half => (value as u32) << (16 - lane),
+            _ => value as u32,
+        };
+        let end = (addr & !7) + len;
+        let page = addr & !0x7FF;
+        for a in addr..end.max(addr) {
+            let b = match size {
+                Size::Dword => (value >> (56 - 8 * (a & 7))) as u8,
+                _ => (word >> (24 - 8 * (a & 3))) as u8,
+            };
+            self.dram_set(page | (a & 0x7FF), b);
         }
     }
 
