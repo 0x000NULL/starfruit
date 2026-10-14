@@ -188,10 +188,18 @@ impl Video {
         let clicked = mouse_down && !self.mouse_was_down;
         self.mouse_was_down = mouse_down;
         let wheel = self.window.get_scroll_wheel().map(|(_, y)| y).unwrap_or(0.0);
+        // the menus follow player 1 (the keyboard and the pads on port 1)
         let pad = pads.first().cloned().unwrap_or_default();
         let (pad_pressed, pad_repeated) = self.pad_repeat.update(pad.mask, now);
         let acts = actions(map, &pressed, &repeated, pad_pressed, pad_repeated);
         let game_mask = crate::input::sanitize(map.mask(|k| down.contains(&k)) | pad.mask);
-        UiInput { pressed, repeated, down, chars, mouse, mouse_down, clicked, wheel, actions: acts, pad_buttons: pad.pressed, game_mask }
+        // rebinding in Settings, and Guide to pause, take a button from any player's pad
+        let mut pad_buttons = pad.pressed;
+        for b in pads.iter().skip(1).flat_map(|p| &p.pressed) {
+            if !pad_buttons.contains(b) {
+                pad_buttons.push(*b);
+            }
+        }
+        UiInput { pressed, repeated, down, chars, mouse, mouse_down, clicked, wheel, actions: acts, pad_buttons, game_mask }
     }
 }

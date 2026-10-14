@@ -1,5 +1,8 @@
-//! Keyboard (minifb) and gamepad (gilrs) -> controller 1; the gamepads themselves are
-//! `basket_app::pads` (one port, `Ports::Shared`).
+//! Keyboard (minifb) and gamepads (gilrs) -> the four controllers; the gamepads themselves are
+//! `basket_app::pads` (four ports, `Ports::Assigned`: pads pinned by `gamepad_ports` first, the
+//! rest in connection order). The keyboard drives player 1 only; players 2-4 are gamepads 2-4.
+//! A port is plugged in ([`Controllers::connected`]) while a pad is assigned to it ([`PadWatch`]);
+//! port 1 always is, because the keyboard drives it.
 //!
 //! [`N64_BUTTONS`] describes the fourteen buttons to the generic input code in the joybus's own
 //! bit order (`N64::set_pad`, `starfruit_test::input::BUTTONS`: A B Z START UP DOWN LEFT RIGHT
@@ -193,6 +196,88 @@ pub fn controller(keys: u16, pad: u16, axes: [i16; 4], half: bool) -> (u16, (i8,
     (sanitize((keys & !DPAD) | pad | c), s)
 }
 
+/// The console's four controller ports.
+pub const PORTS: usize = 4;
+
+/// What the host holds on the four controllers for the next field: each port's buttons and stick
+/// (`N64::set_port`) and which ports have a controller plugged in (bit `i` = port `i + 1`;
+/// port 1 is always plugged in, whatever bit 0 says).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Controllers {
+    pub pads: [(u16, (i8, i8)); PORTS],
+    pub connected: u8,
+}
+
+impl Controllers {
+    /// Whether port `i` (0-3) has a controller.
+    pub fn is_connected(&self, i: usize) -> bool {
+        i == 0 || self.connected & (1 << i) != 0
+    }
+
+    /// The same ports with nothing held (the game is paused).
+    pub fn released(self) -> Controllers {
+        Controllers { pads: [(0, (0, 0)); PORTS], connected: self.connected }
+    }
+}
+
+/// The four controllers from the host: player 1 is the keyboard (`keys`, `half`) and the pads on
+/// port 1; players 2-4 are the pads on their ports. `masks` and `axes` are each port's
+/// `PadPoll::mask` and `Gamepads::axes`; `connected` the ports with a pad ([`PadWatch`]).
+pub fn controllers(keys: u16, half: bool, masks: [u16; PORTS], axes: [[i16; 4]; PORTS], connected: u8) -> Controllers {
+    let pads =
+        std::array::from_fn(|i| if i == 0 { controller(keys, masks[0], axes[0], half) } else { controller(0, masks[i], axes[i], false) });
+    Controllers { pads, connected: connected | 1 }
+}
+
+/// The ports that have a pad, from `basket_app::pads::assign`'s answer (each connected pad's
+/// port): a bit per port, port 1's always set (the keyboard drives it).
+pub fn connected_mask(port_of: &[Option<usize>]) -> u8 {
+    port_of.iter().flatten().filter(|p| **p < PORTS).fold(1, |m, p| m | 1 << p)
+}
+
+/// How hard a pad shakes while the game runs its Rumble Pak's motor (the pak's one motor has a
+/// single speed): both of the pad's motors at this strength.
+pub const RUMBLE_STRENGTH: f32 = 0.75;
+
+/// The `Gamepads::set_rumble_dual(port, strong, weak)` calls for the four ports' Rumble Pak
+/// motors (`N64::rumble`): a running motor shakes both of its pad's motors at
+/// [`RUMBLE_STRENGTH`], a stopped one (or a paused or closed game: all false) neither.
+pub fn rumble_calls(motors: [bool; PORTS]) -> [(usize, f32, f32); PORTS] {
+    std::array::from_fn(|i| {
+        let s = if motors[i] { RUMBLE_STRENGTH } else { 0.0 };
+        (i, s, s)
+    })
+}
+
+/// Which ports have a pad. `basket_app::pads::Gamepads` assigns pads to ports but does not say
+/// which ports are taken, so this keeps a gilrs instance of its own (it never touches force
+/// feedback) and asks `assign` with the same `Ports` and the pads' UUIDs in connection order.
+pub struct PadWatch {
+    gilrs: Option<gilrs::Gilrs>,
+    ports: basket_app::pads::Ports,
+}
+
+impl PadWatch {
+    pub fn new(ports: basket_app::pads::Ports) -> PadWatch {
+        PadWatch { gilrs: gilrs::Gilrs::new().ok(), ports }
+    }
+
+    pub fn set_ports(&mut self, ports: basket_app::pads::Ports) {
+        self.ports = ports;
+    }
+
+    /// The ports with a pad now ([`connected_mask`]); without gamepad support, port 1 alone.
+    pub fn connected(&mut self) -> u8 {
+        let Some(g) = self.gilrs.as_mut() else { return 1 };
+        // the events keep its list of pads current; what they say is `Gamepads`' business
+        while g.next_event().is_some() {}
+        let mut pads: Vec<(usize, [u8; 16])> = g.gamepads().map(|(id, pad)| (usize::from(id), pad.uuid())).collect();
+        pads.sort_by_key(|(id, _)| *id);
+        let uuids: Vec<[u8; 16]> = pads.into_iter().map(|(_, u)| u).collect();
+        connected_mask(&basket_app::pads::assign(&self.ports, &uuids))
+    }
+}
+
 /// Drop simultaneous opposite directions (possible when keyboard and pad disagree); the
 /// controller cannot report them and some games misbehave.
 pub fn sanitize(mask: u16) -> u16 {
@@ -287,6 +372,44 @@ mod tests {
         assert_eq!(controller(0, 0, [0, 0, 30000, -30000], false).0, C_RIGHT | C_UP);
         // a pad stick wins over the keyboard's
         assert_eq!(controller(RIGHT, 0, [0, 32767, 0, 0], false).1, (0, -80));
+    }
+
+    #[test]
+    fn players_two_to_four_are_their_own_pads() {
+        let masks = [0, A | C_UP, START, Z];
+        let axes = [[0; 4], [32767, 0, 0, 0], [0; 4], [0, 0, 0, 30000]];
+        let c = controllers(B | LEFT, false, masks, axes, 0b0110);
+        assert_eq!(c.pads[0], (B, (-80, 0)), "the keyboard is player 1's");
+        assert_eq!(c.pads[1], (A | C_UP, (80, 0)), "player 2: its pad's buttons and left stick");
+        assert_eq!(c.pads[2], (START, (0, 0)));
+        assert_eq!(c.pads[3], (Z | C_DOWN, (0, 0)), "the right stick is the C buttons");
+        assert_eq!(c.connected, 0b0111, "port 1 is always plugged in");
+        assert!(c.is_connected(0) && c.is_connected(1) && c.is_connected(2) && !c.is_connected(3));
+        let r = c.released();
+        assert_eq!((r.pads, r.connected), ([(0, (0, 0)); PORTS], c.connected), "paused: nothing held, nothing unplugged");
+        assert!(Controllers::default().is_connected(0));
+    }
+
+    #[test]
+    fn connected_ports_follow_the_assignment() {
+        use basket_app::pads::{Ports, assign};
+        assert_eq!(connected_mask(&[]), 0b0001, "no pads: the keyboard's port");
+        let (a, b, c) = ([1u8; 16], [2u8; 16], [3u8; 16]);
+        let ports = Ports::Assigned { count: 4, ids: vec![] };
+        assert_eq!(connected_mask(&assign(&ports, &[a, b])), 0b0011);
+        // a pad pinned to player 3 takes port 3, the others fill ports 1 and 2
+        let pinned = Ports::Assigned { count: 4, ids: vec![[9; 16], [8; 16], c] };
+        assert_eq!(connected_mask(&assign(&pinned, &[c])), 0b0101);
+        assert_eq!(connected_mask(&assign(&pinned, &[a, c, b])), 0b0111);
+        assert_eq!(connected_mask(&[None, Some(7)]), 0b0001, "a fifth pad has no port");
+    }
+
+    #[test]
+    fn rumble_runs_both_pad_motors_while_the_pak_motor_runs() {
+        let calls = rumble_calls([true, false, false, true]);
+        assert_eq!(calls, [(0, RUMBLE_STRENGTH, RUMBLE_STRENGTH), (1, 0.0, 0.0), (2, 0.0, 0.0), (3, RUMBLE_STRENGTH, RUMBLE_STRENGTH)]);
+        assert!(RUMBLE_STRENGTH > 0.0 && RUMBLE_STRENGTH <= 1.0);
+        assert!(rumble_calls([false; PORTS]).iter().all(|(_, s, w)| *s == 0.0 && *w == 0.0), "stopped: every port off");
     }
 
     #[test]

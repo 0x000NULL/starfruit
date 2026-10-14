@@ -11,12 +11,20 @@
 //! (`<data dir>/starfruit/saves/<rom stem>.eep`, never beside the cartridge), the `SaveRam` of
 //! [`Machine`]. A state keeps the live save (`N64::load_state`): loading a slot never rolls a save
 //! back.
+//!
+//! The controllers: [`Console`] holds all four ports as the host has them
+//! (`input::Controllers`), plugs a controller into each port that has a pad and puts the pak
+//! setting into every connected one ([`Hardware`]). A Controller Pak's 32 KiB live on disk per
+//! game and port like the cartridge save ([`cpak_path`]: `<rom stem>.mpk`, `.p2.mpk` ..
+//! `.p4.mpk` in the saves folder); a save state never carries them.
 
+use crate::input::{Controllers, PORTS};
 use crate::library::{Art, Platform, RomInfo};
 use crate::saves::SaveRam;
 use crate::slots::{SlotFormat, Snapshot};
 use anyhow::{Context, Result};
 use starfruit_core::N64;
+use starfruit_core::pak::{CPAK_SIZE, Pak};
 pub use starfruit_core::savedb::SaveType;
 use std::path::{Path, PathBuf};
 
@@ -48,19 +56,49 @@ pub fn save_path(saves_dir: &Path, rom: &Path) -> PathBuf {
     saves_dir.join(format!("{stem}.eep"))
 }
 
+/// The Controller Pak of controller `port` (0-3) for `rom`'s game in `saves_dir`: `<rom
+/// stem>.mpk` for controller 1, `<rom stem>.p2.mpk` .. `.p4.mpk` for the others.
+pub fn cpak_path(saves_dir: &Path, rom: &Path, port: usize) -> PathBuf {
+    let stem = rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "game".into());
+    match port {
+        0 => saves_dir.join(format!("{stem}.mpk")),
+        n => saves_dir.join(format!("{stem}.p{}.mpk", n + 1)),
+    }
+}
+
+/// The console's hardware as a game starts (Settings › Controls): the pak in every connected
+/// controller, and the Expansion Pak (fixed until the next start).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hardware {
+    pub pak: Pak,
+    pub expansion_pak: bool,
+}
+
+impl Default for Hardware {
+    /// The settings' defaults: a Rumble Pak, 8 MB.
+    fn default() -> Self {
+        Hardware { pak: Pak::Rumble, expansion_pak: true }
+    }
+}
+
 /// 0RGB -> BGR555 (the top 5 of each 8 bits).
 pub fn bgr555(p: u32) -> u16 {
     (((p >> 19) & 31) | ((p >> 11) & 31) << 5 | ((p >> 3) & 31) << 10) as u16
 }
 
-/// A game in the frontend: the machine, the cartridge image it plays, the host's controller
-/// (re-applied after every reset and state load, CORE-ABI's rule (d)) and its last picture.
+/// A game in the frontend: the machine, the cartridge image it plays, the host's controllers
+/// (re-applied after every reset and state load, CORE-ABI's rule (d)), the paks and its last
+/// picture.
 pub struct Console {
     pub n64: N64,
     /// The cartridge image.
     pub image: PathBuf,
-    buttons: u16,
-    stick: (i8, i8),
+    /// The four controllers as the host holds them.
+    ctl: Controllers,
+    /// What goes into every connected controller.
+    pak: Pak,
+    /// The machine has the Expansion Pak (a reset keeps it).
+    expansion_pak: bool,
     /// The last frame, 0RGB, `frame_w` x `frame_h`.
     frame: Vec<u32>,
     frame_w: usize,
@@ -74,12 +112,16 @@ pub struct Console {
 }
 
 impl Console {
+    /// The machine as it is: its paks stay as they are until [`Console::set_pak`].
     pub fn new(n64: N64, image: &Path) -> Console {
+        let pak = n64.sys.ports[0].pak;
+        let expansion_pak = n64.sys.rdram.mem.len() > 4 << 20;
         let mut c = Console {
             n64,
             image: image.to_path_buf(),
-            buttons: 0,
-            stick: (0, 0),
+            ctl: Controllers::default(),
+            pak,
+            expansion_pak,
             frame: Vec::new(),
             frame_w: 0,
             frame_h: 0,
@@ -92,10 +134,19 @@ impl Console {
         c
     }
 
-    /// Opens a cartridge image (.z64, .n64, .v64, or one inside a .zip) and boots it.
+    /// Opens a cartridge image (.z64, .n64, .v64, or one inside a .zip) and boots it with the
+    /// Expansion Pak and no pak in the controller.
     pub fn open(image: &Path) -> Result<Console> {
         let cart = starfruit_test::open(image)?;
         Ok(Console::new(N64::new(cart, true), image))
+    }
+
+    /// Opens and boots a cartridge image on `hw` (a game session).
+    pub fn open_with(image: &Path, hw: Hardware) -> Result<Console> {
+        let cart = starfruit_test::open(image)?;
+        let mut c = Console::new(N64::new(cart, hw.expansion_pak), image);
+        c.set_pak(hw.pak);
+        Ok(c)
     }
 
     /// Runs one field and takes its picture.
@@ -110,22 +161,83 @@ impl Console {
         self.n64.sys.pal()
     }
 
-    /// Hands the host's controller to the machine.
-    fn apply_pad(&mut self) {
-        self.n64.set_pad(self.buttons, self.stick);
+    /// Hands the host's controllers to the machine: a controller in each port that has one (port
+    /// 1 always), the pak setting in each of those (a pak goes in only when its port's changes,
+    /// so the game sees it inserted once; an unplugged controller takes its pak with it, the
+    /// Controller Pak's contents staying for when it comes back), and the buttons and sticks.
+    fn apply_ports(&mut self) {
+        for i in 0..PORTS {
+            let on = self.ctl.is_connected(i);
+            let pak = if on { self.pak } else { Pak::None };
+            if self.n64.sys.ports[i].connected != on {
+                self.n64.connect(i, on);
+            }
+            if self.n64.sys.ports[i].pak != pak {
+                self.n64.insert_pak(i, pak);
+            }
+            let (buttons, stick) = if on { self.ctl.pads[i] } else { (0, (0, 0)) };
+            self.n64.set_port(i, buttons, stick);
+        }
     }
 
-    /// Controller 1: the buttons (`input::N64_BUTTONS`) and the stick (x right, y up).
+    /// Controller 1: the buttons (`input::N64_BUTTONS`) and the stick (x right, y up); the
+    /// other ports stay as they are.
     pub fn set_input(&mut self, buttons: u16, stick: (i8, i8)) {
-        self.buttons = buttons & crate::input::ALL;
-        self.stick = stick;
-        self.apply_pad();
+        self.ctl.pads[0] = (buttons & crate::input::ALL, stick);
+        self.apply_ports();
     }
 
-    /// The buttons held.
+    /// All four controllers and which are plugged in (applied now: between fields).
+    pub fn set_controllers(&mut self, c: Controllers) {
+        self.ctl = Controllers { pads: c.pads.map(|(b, s)| (b & crate::input::ALL, s)), connected: c.connected };
+        self.apply_ports();
+    }
+
+    /// The four controllers as the host holds them.
+    pub fn controllers(&self) -> Controllers {
+        self.ctl
+    }
+
+    /// Controller 1's buttons and stick.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn input(&self) -> (u16, (i8, i8)) {
-        (self.buttons, self.stick)
+        self.ctl.pads[0]
+    }
+
+    /// The pak for every connected controller (a change swaps it now).
+    pub fn set_pak(&mut self, pak: Pak) {
+        self.pak = pak;
+        self.apply_ports();
+    }
+
+    /// Each port's Rumble Pak motor (`N64::rumble`).
+    pub fn rumble(&self) -> [bool; PORTS] {
+        std::array::from_fn(|i| self.n64.rumble(i))
+    }
+
+    /// Controller `port`'s Controller Pak contents when the game wrote them since the last call
+    /// (taking the core's flag).
+    pub fn take_cpak(&mut self, port: usize) -> Option<Vec<u8>> {
+        let p = &mut self.n64.sys.ports[port];
+        (std::mem::take(&mut p.cpak_dirty) && p.cpak.len() == CPAK_SIZE).then(|| p.cpak.clone())
+    }
+
+    /// Controller `port`'s Controller Pak contents, when it has any.
+    pub fn cpak(&self, port: usize) -> Option<Vec<u8>> {
+        let p = &self.n64.sys.ports[port];
+        (p.cpak.len() == CPAK_SIZE).then(|| p.cpak.clone())
+    }
+
+    /// A Controller Pak file into controller `port`'s pak (another size is refused and kept on
+    /// disk until the game writes the pak).
+    pub fn load_cpak(&mut self, port: usize, data: &[u8]) {
+        if data.len() != CPAK_SIZE {
+            eprintln!("warning: a {}-byte Controller Pak file is not {CPAK_SIZE} bytes; not loaded", data.len());
+            return;
+        }
+        let p = &mut self.n64.sys.ports[port];
+        p.cpak = data.to_vec();
+        p.cpak_dirty = false;
     }
 
     /// Take the VI's picture.
@@ -168,16 +280,21 @@ impl Console {
         self.sound_at = self.n64.sys.cycles;
     }
 
-    /// Power cycle: the same cartridge booted afresh; the save (contents and dirty flag) and the
-    /// host's controller stay.
+    /// Power cycle: the same cartridge booted afresh (with the same Expansion Pak); the save
+    /// (contents and dirty flag), the Controller Paks' contents and the host's controllers and
+    /// paks stay.
     pub fn reset(&mut self) -> Result<()> {
-        let mut n64 = N64::new(starfruit_test::open(&self.image)?, true);
+        let mut n64 = N64::new(starfruit_test::open(&self.image)?, self.expansion_pak);
         n64.set_reference(self.n64.reference());
         n64.set_save_ram(self.n64.save_ram());
         n64.sys.save_dirty = self.n64.sys.save_dirty;
+        for (new, old) in n64.sys.ports.iter_mut().zip(self.n64.sys.ports.iter_mut()) {
+            new.cpak = std::mem::take(&mut old.cpak);
+            new.cpak_dirty = old.cpak_dirty;
+        }
         self.n64 = n64;
         self.restart_sound();
-        self.apply_pad();
+        self.apply_ports();
         self.refresh_frame();
         Ok(())
     }
@@ -190,12 +307,13 @@ impl Console {
         self.n64.save_state()
     }
 
-    /// Load a state (the machine is untouched on failure); the live save stays (the core keeps
-    /// it), the host's controller is re-applied and the picture is the state's.
+    /// Load a state (the machine is untouched on failure, as when it was made with the other
+    /// Expansion Pak setting); the live save and the controllers with their paks stay (the core
+    /// keeps them), the host's controllers are re-applied and the picture is the state's.
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         self.n64.load_state(data).map_err(|e| e.0)?;
         self.restart_sound();
-        self.apply_pad();
+        self.apply_ports();
         self.refresh_frame();
         Ok(())
     }
@@ -320,6 +438,24 @@ impl SaveRam for Machine<'_> {
     }
     fn load_save(&mut self, data: &[u8]) {
         self.c.load_save(data);
+    }
+}
+
+/// Controller `port`'s Controller Pak as the generic save code sees it (its file: [`cpak_path`]).
+pub struct CpakRam<'a> {
+    pub c: &'a mut Console,
+    pub port: usize,
+}
+
+impl SaveRam for CpakRam<'_> {
+    fn save_dirty(&mut self) -> bool {
+        self.c.take_cpak(self.port).is_some()
+    }
+    fn save_data(&self) -> Option<Vec<u8>> {
+        self.c.cpak(self.port)
+    }
+    fn load_save(&mut self, data: &[u8]) {
+        self.c.load_cpak(self.port, data);
     }
 }
 
@@ -600,6 +736,72 @@ pub mod tests {
         assert_eq!(c.n64.sys.ports[0].buttons, crate::input::A);
         assert_eq!(c.n64.save_ram()[8], 9, "the save stays across a power cycle");
         assert!(c.n64.sys.save_dirty, "and is still owed to its file");
+    }
+
+    #[test]
+    fn controller_pak_files_are_named_by_rom_and_player() {
+        let d = Path::new("D:/saves");
+        let rom = Path::new("E:/n64/Mario Kart 64 (USA).z64");
+        assert_eq!(cpak_path(d, rom, 0), PathBuf::from("D:/saves/Mario Kart 64 (USA).mpk"));
+        assert_eq!(cpak_path(d, rom, 1), PathBuf::from("D:/saves/Mario Kart 64 (USA).p2.mpk"));
+        assert_eq!(cpak_path(d, rom, 3), PathBuf::from("D:/saves/Mario Kart 64 (USA).p4.mpk"));
+    }
+
+    /// The paks go into the connected controllers once, follow plugs and the setting, and
+    /// survive a reset and a state load with the Controller Paks' contents.
+    #[test]
+    fn paks_follow_the_plugs_and_survive_reset_and_load() {
+        let dir = temp_dir("paks");
+        let mut c = Console::open_with(&hello_in(&dir, "hello.z64"), Hardware { pak: Pak::Controller, expansion_pak: true }).unwrap();
+        assert_eq!((c.n64.sys.ports[0].pak, c.n64.sys.ports[0].cpak.len()), (Pak::Controller, CPAK_SIZE), "controller 1's pak");
+        assert_eq!(c.n64.sys.ports[1].pak, Pak::None, "nothing plugged into port 2 yet");
+        c.set_controllers(Controllers { connected: 0b0010, ..Controllers::default() });
+        assert!(c.n64.sys.ports[1].connected && c.n64.sys.ports[1].pak == Pak::Controller && c.n64.sys.ports[1].pak_new);
+        c.n64.sys.ports[1].info();
+        c.set_controllers(Controllers { connected: 0b0010, ..Controllers::default() });
+        assert!(!c.n64.sys.ports[1].pak_new, "not inserted again every field");
+        c.n64.sys.ports[1].cpak[5] = 0x77;
+        c.n64.sys.ports[1].cpak_dirty = true;
+        c.run_frame();
+        let s = c.save_state();
+        c.reset().unwrap();
+        assert_eq!(c.n64.sys.ports[1].cpak[5], 0x77, "the pak's contents stay across a power cycle");
+        assert!(c.n64.sys.ports[1].connected && c.n64.sys.ports[1].pak == Pak::Controller, "and so do the plugs");
+        assert_eq!(c.take_cpak(1).map(|d| d[5]), Some(0x77), "still owed to its file");
+        assert_eq!(c.take_cpak(1), None);
+        c.load_state(&s).unwrap();
+        assert_eq!((c.n64.sys.ports[1].cpak[5], c.n64.sys.ports[1].pak), (0x77, Pak::Controller), "a state keeps the live paks");
+        // unplugged: the pak goes with the controller, its contents wait for it
+        c.set_controllers(Controllers::default());
+        assert_eq!((c.n64.sys.ports[1].connected, c.n64.sys.ports[1].pak, c.n64.sys.ports[1].cpak[5]), (false, Pak::None, 0x77));
+        c.set_pak(Pak::Rumble);
+        assert_eq!(c.n64.sys.ports[0].pak, Pak::Rumble, "the setting swaps the pak");
+        assert_eq!(c.cpak(0).map(|d| d.len()), Some(CPAK_SIZE), "the Controller Pak's contents are kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A state made with the Expansion Pak does not load into a console without it (nor the
+    /// other way), leaving the machine as it was; a reset keeps the console's size.
+    #[test]
+    fn states_need_the_same_expansion_pak() {
+        let dir = temp_dir("expansion");
+        let rom = hello_in(&dir, "hello.z64");
+        let mut big = Console::open_with(&rom, Hardware::default()).unwrap();
+        let mut small = Console::open_with(&rom, Hardware { pak: Pak::None, expansion_pak: false }).unwrap();
+        assert_eq!((big.n64.sys.rdram.mem.len(), small.n64.sys.rdram.mem.len()), (8 << 20, 4 << 20));
+        big.run_frame();
+        small.run_frame();
+        let err = small.load_state(&big.save_state()).unwrap_err();
+        assert!(other_expansion_pak_error(&err), "{err}");
+        assert_eq!(small.frame_count(), 1, "the machine is untouched");
+        assert!(big.load_state(&small.save_state()).is_err());
+        small.reset().unwrap();
+        assert_eq!(small.n64.sys.rdram.mem.len(), 4 << 20, "a reset keeps the size");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn other_expansion_pak_error(e: &str) -> bool {
+        e.contains("Expansion Pak")
     }
 
     #[test]

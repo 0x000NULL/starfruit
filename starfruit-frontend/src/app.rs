@@ -9,13 +9,15 @@
 //!
 //! Files: save states and the resume point beside the cartridge (`<stem>.sN.state`, the launcher
 //! contract's names); the cartridge save in `<data dir>/starfruit/saves/<stem>.eep`
-//! (`glue::save_path`); screenshots in `<pictures>/Starfruit`; the library index, captures and
-//! covers in `<cache>/starfruit`.
+//! (`glue::save_path`) and the Controller Paks beside it (`<stem>.mpk`, `<stem>.p2.mpk` ..
+//! `.p4.mpk`, `glue::cpak_path`), both written on the same clock; screenshots in
+//! `<pictures>/Starfruit`; the library index, captures and covers in `<cache>/starfruit`.
 
 use crate::audio::AudioOut;
 use crate::config::{self, AUDIO_PACE_MAX_ADJUST, Cli, FAST_FORWARD_PRESENT, TITLE_REFRESH};
 use crate::debug_ui::{self, Hotkey, HotkeyMap, TitleInfo};
-use crate::glue::{Console, Machine, N64_SLOTS};
+use crate::glue::{Console, CpakRam, Hardware, Machine, N64_SLOTS};
+use crate::input::{Controllers, PORTS};
 use crate::library::Library;
 use crate::pacing::{FpsCounter, Pacer, paced_period};
 use crate::runner::{DEPTH, Field, Runner};
@@ -54,6 +56,12 @@ pub const TOAST_TIME: Duration = Duration::from_millis(1500);
 /// words it "state format N, this build reads M".
 fn old_version(why: &str) -> bool {
     why.contains("state format") || why.contains("save state version")
+}
+
+/// A state the core refused because it was made with the other Expansion Pak setting (its RDRAM
+/// is the other size: `N64::load_state`).
+fn other_expansion_pak(why: &str) -> bool {
+    why.contains("Expansion Pak")
 }
 
 /// The title a cartridge file gives the game: the library's display name of its file name, else
@@ -96,6 +104,13 @@ impl SaveRam for SaveMirror {
     }
 }
 
+/// One controller's Controller Pak file (`glue::cpak_path`), kept as the cartridge save is: the
+/// main thread's copy, fed by the fields that wrote the pak (`Field::cpak`).
+pub struct PakFile {
+    pub saves: SaveManager,
+    mirror: SaveMirror,
+}
+
 /// A loaded game and everything that runs it.
 pub struct Session {
     /// The console and its frame queue.
@@ -106,6 +121,8 @@ pub struct Session {
     /// The cartridge save's file, and the save as the last field left it.
     pub saves: SaveManager,
     mirror: SaveMirror,
+    /// The four Controller Paks' files.
+    pub paks: [PakFile; PORTS],
     pub slots: SlotSet,
     pub audio: Option<AudioOut>,
     pub pacer: Pacer,
@@ -137,9 +154,26 @@ pub struct Session {
 
 impl Session {
     /// Boot `rom` with its cartridge save from `save` (created on the first write), with a frame
-    /// queue of `depth` fields (0 or `runner::DEPTH`).
+    /// queue of `depth` fields (0 or `runner::DEPTH`), on the default hardware (a Rumble Pak,
+    /// the Expansion Pak).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(rom: &Path, save: PathBuf, audio_mode: AudioMode, device: Option<&str>, volume: u8, depth: usize) -> Result<Self> {
-        let mut console = Console::open(rom)?;
+        Self::with_hardware(rom, save, audio_mode, device, volume, depth, Hardware::default())
+    }
+
+    /// [`Session::new`] on `hw`. The Controller Paks' files are in `save`'s folder
+    /// (`glue::cpak_path`), loaded before the game runs.
+    pub fn with_hardware(
+        rom: &Path,
+        save: PathBuf,
+        audio_mode: AudioMode,
+        device: Option<&str>,
+        volume: u8,
+        depth: usize,
+        hw: Hardware,
+    ) -> Result<Self> {
+        let mut console = Console::open_with(rom, hw)?;
+        let saves_dir = save.parent().map(Path::to_path_buf).unwrap_or_default();
         let game = match game_title(rom) {
             t if t.is_empty() => console.code(),
             t => t,
@@ -169,6 +203,15 @@ impl Session {
             Err(e) => eprintln!("warning: {e:#}"),
         }
         let mirror = SaveMirror { data: console.save_data(), dirty: false };
+        let paks = std::array::from_fn(|port| {
+            let saves = SaveManager::new(crate::glue::cpak_path(&saves_dir, rom, port));
+            match saves.load(&mut CpakRam { c: &mut console, port }) {
+                Ok(true) => println!("controller pak {}: {}", port + 1, saves.path().display()),
+                Ok(false) => {}
+                Err(e) => eprintln!("warning: {e:#}"),
+            }
+            PakFile { saves, mirror: SaveMirror { data: console.cpak(port), dirty: false } }
+        });
         let save_written = std::fs::metadata(saves.path()).and_then(|m| m.modified()).ok();
         let slots = crate::glue::scan_slots(rom);
         let audio = if audio_mode == AudioMode::Off {
@@ -195,6 +238,7 @@ impl Session {
             pal,
             saves,
             mirror,
+            paks,
             slots,
             audio,
             pacer: Pacer::new(),
@@ -246,6 +290,16 @@ impl Session {
         {
             a.push(&field.audio);
         }
+        self.take_saves(&mut field);
+        if self.frames.is_multiple_of(self.autosave_frames.max(1)) {
+            self.flush_save();
+        }
+        self.field = field;
+        self.fps.tick();
+    }
+
+    /// The cartridge save and the Controller Paks a field carries, into their files' mirrors.
+    fn take_saves(&mut self, field: &mut Field) {
         if let Some(save) = field.save.take() {
             // the probe found the chip: the file takes its extension
             let path = self.saves.path();
@@ -256,13 +310,16 @@ impl Session {
             self.mirror.dirty = true;
         }
         self.saves.poll(&mut self.mirror);
-        if self.frames.is_multiple_of(self.autosave_frames.max(1)) {
-            self.flush_save();
+        for (pak, data) in self.paks.iter_mut().zip(field.cpak.iter_mut()) {
+            if let Some(data) = data.take() {
+                pak.mirror.data = Some(data);
+                pak.mirror.dirty = true;
+            }
+            pak.saves.poll(&mut pak.mirror);
         }
-        self.field = field;
-        self.fps.tick();
     }
 
+    /// Write the cartridge save and the Controller Paks the game changed since their last write.
     pub fn flush_save(&mut self) {
         match self.saves.flush(&mut self.mirror) {
             Ok(true) => {
@@ -272,14 +329,27 @@ impl Session {
             Ok(false) => {}
             Err(e) => eprintln!("save failed: {e:#}"),
         }
+        self.flush_paks();
     }
 
-    /// Write the save file now (F6). Returns whether the cartridge has a save.
+    fn flush_paks(&mut self) {
+        for pak in &mut self.paks {
+            match pak.saves.flush(&mut pak.mirror) {
+                Ok(true) => println!("controller pak written: {}", pak.saves.path().display()),
+                Ok(false) => {}
+                Err(e) => eprintln!("controller pak save failed: {e:#}"),
+            }
+        }
+    }
+
+    /// Write the save file now (F6), and the Controller Paks the game changed. Returns whether
+    /// the cartridge has a save.
     pub fn write_save_now(&mut self) -> Result<bool> {
         let r = self.saves.force_write(&mut self.mirror);
         if matches!(r, Ok(true)) {
             self.save_written = Some(SystemTime::now());
         }
+        self.flush_paks();
         r
     }
 
@@ -320,14 +390,33 @@ impl Session {
     }
 
     /// Controller 1 for the fields that start from now on.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_input(&mut self, buttons: u16, stick: (i8, i8)) {
         self.runner.set_input(buttons, stick);
+    }
+
+    /// The four controllers (and which are plugged in) for the fields that start from now on.
+    pub fn set_controllers(&mut self, c: Controllers) {
+        self.runner.set_controllers(c);
+    }
+
+    /// The pak in every connected controller (Settings › Controls), swapped between fields.
+    pub fn set_pak(&mut self, pak: starfruit_core::pak::Pak) {
+        self.runner.with(|c| c.set_pak(pak));
+    }
+
+    /// The Rumble Pak motors as the field on screen left them; all off while paused.
+    pub fn rumble(&self) -> [bool; PORTS] {
+        if self.paused { [false; PORTS] } else { self.field.rumble }
     }
 
     /// The machine changed under the queue (a state, a reset): the fields queued from before are
     /// dropped and the picture is the machine's.
     fn machine_changed(&mut self) {
-        self.runner.clear();
+        // what the dropped fields wrote is in the machine still, and owed to the files
+        for mut f in self.runner.clear() {
+            self.take_saves(&mut f);
+        }
         self.field = self.runner.with(|c| shown_field(c));
         self.resync();
     }
@@ -383,6 +472,9 @@ impl Session {
                 let why = match &e {
                     slots::SlotError::Missing => format!("Slot {slot} is empty"),
                     _ if old_version(&e.to_string()) => format!("Slot {slot} is from an older version of Starfruit; started fresh"),
+                    _ if other_expansion_pak(&e.to_string()) => {
+                        format!("Slot {slot} was saved with the other Expansion Pak setting; started fresh")
+                    }
                     _ => format!("Couldn't load slot {slot}; started fresh"),
                 };
                 self.show_toast(why);
@@ -465,7 +557,11 @@ impl Session {
                 Ok(()) => self.show_toast("Resumed where you left off"),
                 Err(e) => {
                     eprintln!("resume: {e}");
-                    self.show_toast("Couldn't resume");
+                    self.show_toast(if other_expansion_pak(&e.to_string()) {
+                        "Couldn't resume: the save state was made with the other Expansion Pak setting"
+                    } else {
+                        "Couldn't resume"
+                    });
                 }
             }
         }
@@ -480,7 +576,17 @@ impl Session {
 /// The console's current picture as a field (a new session, a state just loaded).
 fn shown_field(c: &Console) -> Field {
     let (f, w, h) = c.frame();
-    Field { frame: f.to_vec(), w, h, audio: Vec::new(), frames: c.frame_count(), save: None, save_ext: c.save_ext() }
+    Field {
+        frame: f.to_vec(),
+        w,
+        h,
+        audio: Vec::new(),
+        frames: c.frame_count(),
+        save: None,
+        save_ext: c.save_ext(),
+        cpak: Default::default(),
+        rumble: c.rumble(),
+    }
 }
 
 /// Run-time options: the command line plus what the settings file resolved to.
@@ -507,10 +613,12 @@ pub struct App {
     pub opts: RunOptions,
     pub canvas: Canvas,
     pub quit: bool,
-    /// The gamepads' sticks after this pass's poll (`Gamepads::axes`) and their button mask
-    /// (`PadPoll::mask`), for the controller.
-    pub pad_axes: [i16; 4],
-    pub pad_mask: u16,
+    /// Per port, the gamepads' sticks after this pass's poll (`Gamepads::axes`) and their button
+    /// mask (`PadPoll::mask`), and the ports that have a pad (`input::PadWatch`), for the
+    /// controllers.
+    pub pad_axes: [[i16; 4]; PORTS],
+    pub pad_masks: [u16; PORTS],
+    pub pad_connected: u8,
     /// Current slot (1..=8): what in-game F5/F7 act on; the last slot used in any menu.
     pub slot_cursor: u8,
     pub library: Library,
@@ -587,8 +695,9 @@ impl App {
             opts,
             canvas: Canvas::new(ui::tokens::layout::DESIGN_W, ui::tokens::layout::DESIGN_H, Fonts::new()),
             quit: false,
-            pad_axes: [0; 4],
-            pad_mask: 0,
+            pad_axes: [[0; 4]; PORTS],
+            pad_masks: [0; PORTS],
+            pad_connected: 1,
             slot_cursor: 1,
             library,
             library_screen: LibraryScreen::new(),
@@ -719,7 +828,9 @@ impl App {
     pub fn start_game(&mut self, rom: &Path, offer_resume: bool) -> Result<()> {
         let save = crate::glue::save_path(&self.saves_dir, rom);
         let depth = if self.settings.frame_queue { DEPTH } else { 0 };
-        let mut s = Session::new(rom, save, self.settings.audio, self.settings.audio_device.as_deref(), self.settings.volume, depth)?;
+        let hw = Hardware { pak: self.settings.pak.pak(), expansion_pak: self.settings.expansion_pak };
+        let mut s =
+            Session::with_hardware(rom, save, self.settings.audio, self.settings.audio_device.as_deref(), self.settings.volume, depth, hw)?;
         s.autosave_frames = self.settings.autosave_frames;
         self.game_screen = GameScreen::new();
         if offer_resume {
@@ -788,6 +899,8 @@ impl App {
         if let Some(s) = self.session.as_mut() {
             s.autosave_frames = self.settings.autosave_frames;
             s.set_queue(self.settings.frame_queue);
+            // the pak swaps now; the Expansion Pak waits for the next game
+            s.set_pak(self.settings.pak.pak());
             let gain = crate::audio::volume_gain(self.settings.volume);
             match self.settings.audio {
                 AudioMode::Off => {
@@ -891,6 +1004,15 @@ impl App {
             Screen::Settings { back } => self.update_settings(input, back),
         }
         Ok(())
+    }
+
+    /// The Rumble Pak motors the pads should run now: the shown field's while the game is
+    /// played; none while it is paused, on another screen or closed.
+    pub fn rumble(&self) -> [bool; PORTS] {
+        match &self.session {
+            Some(s) if self.screen == Screen::Game && self.game_screen.mode == Mode::Playing => s.rumble(),
+            _ => [false; PORTS],
+        }
     }
 
     /// Open the save-states screen for the running game (or for `rom` from the library).
@@ -1152,13 +1274,11 @@ impl App {
         let Some(s) = self.session.as_mut() else { return Ok(()) };
         let playing = self.game_screen.mode == Mode::Playing;
         s.set_paused(!playing);
-        let (buttons, stick) = if playing {
-            let keys = self.keymap.mask(|k| input.down.contains(&k));
-            crate::input::controller(keys, self.pad_mask, self.pad_axes, input.is_down(minifb::Key::LeftShift))
-        } else {
-            (0, (0, 0))
-        };
-        s.set_input(buttons, stick);
+        let keys = self.keymap.mask(|k| input.down.contains(&k));
+        let held =
+            crate::input::controllers(keys, input.is_down(minifb::Key::LeftShift), self.pad_masks, self.pad_axes, self.pad_connected);
+        // paused, nothing is held, but nothing is unplugged either
+        s.set_controllers(if playing { held } else { held.released() });
         if (!s.paused || self.step) && s.step() && self.opts.exit_after.is_some_and(|n| s.frames >= n) {
             self.quit = true;
         }
@@ -1586,6 +1706,164 @@ mod tests {
         assert_eq!(again.runner.with(|c| c.n64.save_ram()[3 * 8]), 0x5A, "the next session reads the save");
         let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert!(names.iter().all(|n| !n.ends_with(".eep")), "no save file beside the cartridge: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a game writes to a Controller Pak lands in `<stem>.mpk` (`<stem>.p2.mpk` for
+    /// controller 2) in the saves folder, on the cartridge save's clock, and the next session
+    /// loads it before the game runs; queued and inline alike.
+    #[test]
+    fn controller_paks_land_in_their_files_and_load_back() {
+        use starfruit_core::pak::{CPAK_SIZE, Pak};
+        for depth in [DEPTH, 0] {
+            let dir = temp_dir(&format!("app-paks-{depth}"));
+            let rom = hello_in(&dir, "Paks (World).z64");
+            let hw = Hardware { pak: Pak::Controller, expansion_pak: true };
+            let open = || {
+                let save = dir.join("saves").join("Paks (World).eep");
+                Session::with_hardware(&rom, save, AudioMode::Off, None, 10, depth, hw).unwrap()
+            };
+            let mut s = open();
+            s.set_controllers(Controllers { connected: 0b0010, ..Controllers::default() });
+            play(&mut s, 3);
+            s.set_paused(true);
+            // what a game's save leaves in the paks (the joybus path is the core's own tests')
+            s.runner.with(|c| {
+                for (port, byte) in [(0, 0x11), (1, 0x22)] {
+                    let p = &mut c.n64.sys.ports[port];
+                    assert_eq!(p.cpak.len(), CPAK_SIZE, "depth {depth}: port {port} has a Controller Pak");
+                    p.cpak[0x300] = byte;
+                    p.cpak_dirty = true;
+                }
+            });
+            // the fields queued before the write are shown first
+            for _ in 0..=DEPTH {
+                s.step();
+            }
+            assert!(s.paks[0].saves.is_pending() && s.paks[1].saves.is_pending(), "depth {depth}");
+            assert!(!s.paks[2].saves.is_pending(), "depth {depth}: nothing written to controller 3");
+            s.flush_save();
+            let saves = dir.join("saves");
+            let p1 = std::fs::read(saves.join("Paks (World).mpk")).unwrap();
+            let p2 = std::fs::read(saves.join("Paks (World).p2.mpk")).unwrap();
+            assert_eq!((p1.len(), p1[0x300], p2.len(), p2[0x300]), (CPAK_SIZE, 0x11, CPAK_SIZE, 0x22), "depth {depth}");
+            assert!(!saves.join("Paks (World).p3.mpk").exists(), "depth {depth}: an untouched pak has no file");
+            drop(s);
+            let mut again = open();
+            assert_eq!(
+                again.runner.with(|c| (c.n64.sys.ports[0].cpak[0x300], c.n64.sys.ports[1].cpak[0x300])),
+                (0x11, 0x22),
+                "depth {depth}: the next session loads both"
+            );
+            assert!(!again.paks[0].saves.is_pending(), "depth {depth}: loading is not a write");
+            drop(again);
+            let names: Vec<String> =
+                std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            assert!(names.iter().all(|n| !n.ends_with(".mpk")), "depth {depth}: nothing beside the cartridge: {names:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The Expansion Pak setting holds from a game's start; a state made with the other setting
+    /// is refused, and says why.
+    #[test]
+    fn states_from_the_other_expansion_pak_do_not_load() {
+        use starfruit_core::pak::Pak;
+        let (dir, rom) = rom_in("expansion");
+        let save = || dir.join("saves").join("game.eep");
+        let mut big = session(&rom, 0);
+        play(&mut big, 3);
+        big.set_paused(true);
+        big.save_slot(3).unwrap();
+        let mut small =
+            Session::with_hardware(&rom, save(), AudioMode::Off, None, 10, 0, Hardware { pak: Pak::Rumble, expansion_pak: false }).unwrap();
+        assert_eq!(small.runner.with(|c| c.n64.sys.rdram.mem.len()), 4 << 20);
+        let e = small.load_slot(3).unwrap_err();
+        assert!(e.to_string().contains("Expansion Pak"), "{e}");
+        assert!(!small.load_start_slot(3));
+        let toast = small.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("other Expansion Pak setting"), "{toast:?}");
+        assert_eq!(small.runner.with(|c| c.frame_count()), 0, "the boot is untouched");
+        // the App: the setting applies at the next start, not to the game running
+        let rom_s = rom.to_string_lossy().into_owned();
+        let mut settings = Settings::default();
+        settings.expansion_pak = false;
+        settings.frame_queue = false;
+        let mut app = App::with_settings(&cli(&[&rom_s, "--no-audio", "--no-resume"]), settings, None).unwrap();
+        let ram = |app: &mut App| app.session.as_mut().unwrap().runner.with(|c| c.n64.sys.rdram.mem.len());
+        assert_eq!(ram(&mut app), 4 << 20);
+        app.handle_outcome(Outcome::LoadSlot(3), Instant::now());
+        let toast = app.session.as_ref().unwrap().toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("Expansion Pak"), "the pause panel says why: {toast:?}");
+        app.settings.expansion_pak = true;
+        app.apply_settings();
+        assert_eq!(ram(&mut app), 4 << 20, "not live");
+        app.start_game(&rom, false).unwrap();
+        assert_eq!(ram(&mut app), 8 << 20, "the next start");
+        let _ = slots::delete(&rom, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Players 2-4 reach their ports from their pads; a port with no pad is unplugged.
+    #[test]
+    fn every_player_reaches_the_game() {
+        let (dir, rom) = rom_in("players");
+        let rom_s = rom.to_string_lossy().into_owned();
+        let mut settings = Settings::default();
+        settings.frame_queue = false;
+        let mut app = App::with_settings(&cli(&[&rom_s, "--no-audio", "--no-resume"]), settings, None).unwrap();
+        app.pad_masks = [0, crate::input::B, 0, crate::input::START];
+        app.pad_axes[3] = [32767, 0, 0, 0];
+        app.pad_connected = 0b1010;
+        let held = UiInput { down: vec![minifb::Key::X], ..UiInput::default() };
+        app.update_game(&held, false).unwrap();
+        let ports = app.session.as_mut().unwrap().runner.with(|c| c.n64.sys.ports.clone());
+        assert_eq!((ports[0].buttons, ports[0].connected), (crate::input::A, true), "the keyboard is player 1");
+        assert_eq!((ports[1].buttons, ports[1].connected), (crate::input::B, true));
+        assert!(!ports[2].connected, "no pad on port 3");
+        assert_eq!((ports[3].buttons, ports[3].stick, ports[3].connected), (crate::input::START, (80, 0), true));
+        assert!(ports.iter().filter(|p| p.connected).all(|p| p.pak == starfruit_core::pak::Pak::Rumble), "the default pak");
+        // paused: nothing held, nothing unplugged
+        app.handle_outcome(Outcome::Pause, Instant::now());
+        app.update_game(&held, false).unwrap();
+        app.handle_outcome(Outcome::Resume, Instant::now());
+        app.pad_masks = [0; PORTS];
+        app.update_game(&UiInput::default(), false).unwrap();
+        let ports = app.session.as_mut().unwrap().runner.with(|c| c.n64.sys.ports.clone());
+        assert!(ports[1].connected && ports[3].connected && ports.iter().all(|p| p.buttons == 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Rumble Pak's motor runs the player's pad while the game is played, and stops when it
+    /// pauses or quits (`main` sends `input::rumble_calls(app.rumble())` every pass).
+    #[test]
+    fn rumble_follows_the_game_and_stops_when_it_pauses_or_quits() {
+        use crate::input::{RUMBLE_STRENGTH, rumble_calls};
+        let (dir, rom) = rom_in("rumble");
+        let rom_s = rom.to_string_lossy().into_owned();
+        let mut settings = Settings::default();
+        settings.frame_queue = false;
+        let mut app = App::with_settings(&cli(&[&rom_s, "--no-audio", "--no-resume"]), settings, None).unwrap();
+        app.pad_connected = 0b0010;
+        app.update_game(&UiInput::default(), false).unwrap();
+        assert_eq!(app.rumble(), [false; PORTS]);
+        app.session.as_mut().unwrap().runner.with(|c| c.n64.sys.ports[1].rumble = true);
+        app.update_game(&UiInput::default(), false).unwrap();
+        assert_eq!(app.rumble(), [false, true, false, false]);
+        assert_eq!(rumble_calls(app.rumble())[1], (1, RUMBLE_STRENGTH, RUMBLE_STRENGTH));
+        assert_eq!(rumble_calls(app.rumble())[0], (0, 0.0, 0.0));
+        app.handle_outcome(Outcome::Pause, Instant::now());
+        assert_eq!(app.rumble(), [false; PORTS], "paused");
+        app.handle_outcome(Outcome::Resume, Instant::now());
+        app.update_game(&UiInput::default(), false).unwrap();
+        assert_eq!(app.rumble(), [false, true, false, false]);
+        // Settings › Controller pak: none takes the Rumble Pak out
+        app.settings.pak = crate::settings::PakChoice::None;
+        app.apply_settings();
+        app.update_game(&UiInput::default(), false).unwrap();
+        assert_eq!(app.rumble(), [false; PORTS], "no pak, no rumble");
+        app.handle_outcome(Outcome::QuitToLibrary, Instant::now());
+        assert_eq!(app.rumble(), [false; PORTS], "quit");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

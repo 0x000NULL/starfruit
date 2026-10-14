@@ -5,8 +5,9 @@
 //!
 //! Layout: `app` (screens and the game session), `runner` (the frame queue: emulation on its own
 //! thread up to 2 fields ahead of the display), `ui` (basket-ui: window-resolution rendering),
-//! `window` (minifb, input snapshot, full screen), `input` (controller 1: buttons and the stick),
-//! `glue` (starfruit-core behind the generic traits: the 4:3 picture, the cartridge save),
+//! `window` (minifb, input snapshot, full screen), `input` (the four controllers: buttons, the
+//! stick, which ports are plugged in, rumble), `glue` (starfruit-core behind the generic traits:
+//! the 4:3 picture, the cartridge save, the paks),
 //! `pixels` (BGR555 and the brand marks), `debug_ui` (hotkeys, register dump, screenshots, title
 //! bar), `config` (CLI + constants).
 //!
@@ -27,10 +28,20 @@
 //! stick is the stick and the right stick the C buttons, D-pad, Start. Keys and pad buttons are
 //! rebindable in Settings.
 //!
+//! Four players: the keyboard and the first gamepad are player 1, the second to fourth gamepads
+//! players 2-4 (`gamepad_ports` in the settings file pins pads to players by gilrs UUID, as
+//! Crabapple's does; the rest fill the free players in connection order). A controller is
+//! plugged into a port while a pad is assigned to it, between fields; port 1 always has one. Every
+//! connected controller holds the pak Settings › Controls chooses (`pak`: a Rumble Pak by default,
+//! which shakes that player's pad; a Controller Pak; or none). The Expansion Pak (`expansion_pak`,
+//! on by default) applies from the next game's start; a save state made with the other setting
+//! does not load.
+//!
 //! The cartridge save (EEPROM) is `<data dir>/starfruit/saves/<rom stem>.eep`
-//! (`%APPDATA%\starfruit\saves` on Windows). Nothing is written beside the cartridges but the save
-//! states the launcher contract names there (`<stem>.sN.state`/`.png`). Loading a state never
-//! takes the save file back in time.
+//! (`%APPDATA%\starfruit\saves` on Windows), and each Controller Pak `<rom stem>.mpk` (player 1)
+//! or `<rom stem>.p2.mpk` .. `.p4.mpk` beside it. Nothing is written beside the cartridges but the
+//! save states the launcher contract names there (`<stem>.sN.state`/`.png`). Loading a state never
+//! takes the save file or a Controller Pak back in time.
 
 mod app;
 mod brand;
@@ -270,11 +281,15 @@ fn run(cli: &Cli) -> Result<()> {
     let (vw, vh) = video.size();
     println!("window: {vw}x{vh}{}", if cli.fullscreen { " (fullscreen)" } else { "" });
     let mut pads = basket_app::pads::Gamepads::new(app.settings.ports());
+    let mut watch = crate::input::PadWatch::new(app.settings.ports());
 
     while video.is_open() && !app.quit {
-        let polls = pads.poll_ports(&[&app.padmap]);
-        app.pad_axes = pads.axes(0);
-        app.pad_mask = polls.first().map(|p| p.mask).unwrap_or(0);
+        let polls = pads.poll_ports(&[&app.padmap; crate::input::PORTS]);
+        for port in 0..crate::input::PORTS {
+            app.pad_axes[port] = pads.axes(port);
+            app.pad_masks[port] = polls.get(port).map(|p| p.mask).unwrap_or(0);
+        }
+        app.pad_connected = watch.connected();
         let input = video.gather_input(&app.keymap, &polls, Instant::now());
         app.update(&input, &video)?;
         if app.quit {
@@ -290,9 +305,17 @@ fn run(cli: &Cli) -> Result<()> {
         if app.settings_dirty {
             app.apply_settings();
             pads.set_ports(app.settings.ports());
+            watch.set_ports(app.settings.ports());
         }
         app.render(&mut video)?;
+        // the Rumble Paks: every pass, so a pause or a closed game stops the motors
+        for (port, strong, weak) in crate::input::rumble_calls(app.rumble()) {
+            pads.set_rumble_dual(port, strong, weak);
+        }
         app.pace();
+    }
+    for port in 0..crate::input::PORTS {
+        pads.set_rumble_dual(port, 0.0, 0.0);
     }
     let size = video.windowed_size();
     app.shutdown(size);

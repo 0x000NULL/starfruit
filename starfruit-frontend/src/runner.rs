@@ -4,10 +4,11 @@
 //! field per refresh and, when none is ready, shows the last one again.
 //!
 //! * The emulation thread runs a field whenever the queue holds fewer than `depth` finished
-//!   fields and the game is not paused, reading the controller as the field starts.
+//!   fields and the game is not paused, reading the four controllers (`input::Controllers`: each
+//!   port's buttons and stick, and which ports are plugged in) as the field starts.
 //! * Everything a field made travels with it ([`Field`]): its picture, its sound (presented with
-//!   the picture, so sound follows the presenter's clock, not emulation's) and the cartridge save
-//!   when the game wrote it.
+//!   the picture, so sound follows the presenter's clock, not emulation's), the cartridge save
+//!   and each Controller Pak when the game wrote them, and the Rumble Pak motors.
 //! * Whatever needs the machine itself (save states, a reset, the resume point, screenshots)
 //!   parks the thread between fields and borrows the console ([`Runner::with`]); a state load or
 //!   a reset then drops the fields queued from before it ([`Runner::clear`]).
@@ -15,6 +16,7 @@
 //!   is shown: no thread, the lowest input lag.
 
 use crate::glue::Console;
+use crate::input::{Controllers, PORTS};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -39,18 +41,25 @@ pub struct Field {
     /// its file's extension (the chip may have been found during the field: `savedb`).
     pub save: Option<Vec<u8>>,
     pub save_ext: &'static str,
+    /// Each controller's Controller Pak as this field left it, when the game wrote it during the
+    /// field (its `.mpk` file is the presenter's: `app::Session`).
+    pub cpak: [Option<Vec<u8>>; PORTS],
+    /// Each controller's Rumble Pak motor as the field ended.
+    pub rumble: [bool; PORTS],
 }
 
 impl Field {
-    /// Runs one field of `c` with the controller `input` and takes what it made.
-    fn run(c: &mut Console, input: (u16, (i8, i8))) -> Field {
-        c.set_input(input.0, input.1);
+    /// Runs one field of `c` with the controllers `input` (plugged in, unplugged and paks
+    /// swapped here, between fields) and takes what it made.
+    fn run(c: &mut Console, input: Controllers) -> Field {
+        c.set_controllers(input);
         c.run_frame();
         let mut audio = Vec::new();
         c.drain_audio(&mut audio);
         let save = if c.save_dirty() { c.save_data() } else { None };
+        let cpak = std::array::from_fn(|i| c.take_cpak(i));
         let (f, w, h) = c.frame();
-        Field { frame: f.to_vec(), w, h, audio, frames: c.frame_count(), save, save_ext: c.save_ext() }
+        Field { frame: f.to_vec(), w, h, audio, frames: c.frame_count(), save, save_ext: c.save_ext(), cpak, rumble: c.rumble() }
     }
 }
 
@@ -58,7 +67,7 @@ struct Shared {
     /// The console, while the emulation thread is not running a field with it.
     console: Option<Console>,
     queue: VecDeque<Field>,
-    input: (u16, (i8, i8)),
+    input: Controllers,
     /// The game is playing (the thread runs fields).
     running: bool,
     /// The caller wants the console: the thread stops between fields.
@@ -77,7 +86,7 @@ enum Mode {
     /// Depth 0: the console is the caller's.
     Inline {
         console: Box<Console>,
-        input: (u16, (i8, i8)),
+        input: Controllers,
     },
     Queued(Thread),
 }
@@ -92,7 +101,8 @@ pub struct Runner {
 impl Runner {
     /// Runs `console` with a frame queue of `depth` fields (0 or [`DEPTH`]).
     pub fn new(console: Console, depth: usize) -> Runner {
-        let mut r = Runner { mode: Mode::Inline { console: Box::new(console), input: (0, (0, 0)) }, late: 0 };
+        let input = console.controllers();
+        let mut r = Runner { mode: Mode::Inline { console: Box::new(console), input }, late: 0 };
         r.set_depth(depth);
         r
     }
@@ -134,7 +144,7 @@ impl Runner {
     }
 
     /// Stops the thread (if any) and takes the console back with the controller.
-    fn take_console(&mut self) -> (Console, (u16, (i8, i8))) {
+    fn take_console(&mut self) -> (Console, Controllers) {
         let placeholder = Mode::Queued(Thread { shared: Arc::new((Mutex::new(Shared::empty()), Condvar::new())), handle: None });
         match std::mem::replace(&mut self.mode, placeholder) {
             Mode::Inline { console, input } => (*console, input),
@@ -153,11 +163,19 @@ impl Runner {
         }
     }
 
-    /// The controller the next field reads.
+    /// Controller 1 for the next field (the other ports as they were).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_input(&mut self, buttons: u16, stick: (i8, i8)) {
+        let mut c = self.input();
+        c.pads[0] = (buttons, stick);
+        self.set_controllers(c);
+    }
+
+    /// The four controllers the next field reads, and which are plugged in.
+    pub fn set_controllers(&mut self, c: Controllers) {
         match &mut self.mode {
-            Mode::Inline { input, .. } => *input = (buttons, stick),
-            Mode::Queued(t) => t.lock().input = (buttons, stick),
+            Mode::Inline { input, .. } => *input = c,
+            Mode::Queued(t) => t.lock().input = c,
         }
     }
 
@@ -210,7 +228,7 @@ impl Runner {
         self.with(|c| Field::run(c, input))
     }
 
-    fn input(&self) -> (u16, (i8, i8)) {
+    fn input(&self) -> Controllers {
         match &self.mode {
             Mode::Inline { input, .. } => *input,
             Mode::Queued(t) => t.lock().input,
@@ -226,11 +244,16 @@ impl Runner {
         }
     }
 
-    /// Drops the queued fields (after a state load or a reset: they are from before it).
-    pub fn clear(&mut self) {
-        if let Mode::Queued(t) = &mut self.mode {
-            t.lock().queue.clear();
-            t.shared.1.notify_all();
+    /// Drops the queued fields (after a state load or a reset: they are from before it) and
+    /// returns them, for the saves they carry.
+    pub fn clear(&mut self) -> Vec<Field> {
+        match &mut self.mode {
+            Mode::Queued(t) => {
+                let dropped = t.lock().queue.drain(..).collect();
+                t.shared.1.notify_all();
+                dropped
+            }
+            Mode::Inline { .. } => Vec::new(),
         }
     }
 
@@ -263,7 +286,15 @@ impl Drop for Runner {
 
 impl Shared {
     fn empty() -> Shared {
-        Shared { console: None, queue: VecDeque::new(), input: (0, (0, 0)), running: false, park: false, quit: true, panicked: None }
+        Shared {
+            console: None,
+            queue: VecDeque::new(),
+            input: Controllers::default(),
+            running: false,
+            park: false,
+            quit: true,
+            panicked: None,
+        }
     }
 }
 
@@ -401,6 +432,71 @@ mod tests {
         let f = r.step_field();
         assert_eq!(f.save.as_ref().map(|s| s[24]), Some(0x77));
         assert!(r.step_field().save.is_none(), "only when written");
+    }
+
+    /// Four players' buttons and sticks, and which ports are plugged in, reach the machine's
+    /// ports through the runner, queued and inline alike; the paks follow the plugs.
+    #[test]
+    fn every_port_reaches_the_machine_queued_and_inline() {
+        use crate::input::{A, B, START, Z};
+        use starfruit_core::pak::Pak;
+        for depth in [DEPTH, 0] {
+            let mut c = console();
+            c.set_pak(Pak::Rumble);
+            let mut r = Runner::new(c, depth);
+            let ctl = Controllers { pads: [(A, (1, 2)), (B, (3, 4)), (Z, (-5, 6)), (START, (7, -8))], connected: 0b1011 };
+            r.set_controllers(ctl);
+            for _ in 0..3 {
+                r.step_field();
+            }
+            let ports = r.with(|c| c.n64.sys.ports.clone());
+            assert_eq!((ports[0].buttons, ports[0].stick, ports[0].connected), (A, (1, 2), true), "depth {depth}");
+            assert_eq!((ports[1].buttons, ports[1].stick, ports[1].connected), (B, (3, 4), true), "depth {depth}");
+            assert_eq!((ports[2].buttons, ports[2].connected, ports[2].pak), (0, false, Pak::None), "depth {depth}: unplugged");
+            assert_eq!((ports[3].buttons, ports[3].stick, ports[3].connected), (START, (7, -8), true), "depth {depth}");
+            assert!(ports.iter().filter(|p| p.connected).all(|p| p.pak == Pak::Rumble), "depth {depth}: a pak in each controller");
+            // player 3 plugs in, player 2 pulls out: from the next field on
+            r.set_controllers(Controllers { connected: 0b1101, ..ctl });
+            assert!(r.with(|c| c.n64.sys.ports[1].connected), "depth {depth}: not before the field");
+            r.step_field();
+            let ports = r.with(|c| c.n64.sys.ports.clone());
+            assert_eq!((ports[1].connected, ports[1].pak), (false, Pak::None), "depth {depth}");
+            assert_eq!(
+                (ports[2].buttons, ports[2].stick, ports[2].connected, ports[2].pak),
+                (Z, (-5, 6), true, Pak::Rumble),
+                "depth {depth}"
+            );
+            // port 1 stays plugged in whatever the mask says (the keyboard)
+            r.set_controllers(Controllers { connected: 0, ..ctl });
+            r.step_field();
+            assert!(r.with(|c| c.n64.sys.ports[0].connected), "depth {depth}");
+            assert_eq!(r.with(|c| c.controllers().pads[3]), (START, (7, -8)), "depth {depth}: the host's view");
+        }
+    }
+
+    /// A Controller Pak the game wrote travels with the field that wrote it, once; the Rumble
+    /// Pak's motor with every field.
+    #[test]
+    fn controller_pak_writes_and_rumble_travel_with_the_field() {
+        use starfruit_core::pak::{CPAK_SIZE, Pak};
+        let mut c = console();
+        c.set_pak(Pak::Controller);
+        let mut r = Runner::new(c, DEPTH);
+        r.set_controllers(Controllers { connected: 0b0011, ..Controllers::default() });
+        let f = r.step_field();
+        assert!(f.cpak.iter().all(Option::is_none), "nothing written");
+        r.with(|c| {
+            c.n64.sys.ports[1].cpak[0x100] = 0x42;
+            c.n64.sys.ports[1].cpak_dirty = true;
+        });
+        let f = r.step_field();
+        assert_eq!(f.cpak[1].as_ref().map(|d| (d.len(), d[0x100])), Some((CPAK_SIZE, 0x42)));
+        assert!(f.cpak[0].is_none());
+        assert!(r.step_field().cpak[1].is_none(), "only when written");
+        assert_eq!(f.rumble, [false; PORTS]);
+        r.with(|c| c.set_pak(Pak::Rumble));
+        r.with(|c| c.n64.sys.ports[1].rumble = true);
+        assert_eq!(r.step_field().rumble, [false, true, false, false]);
     }
 
     #[test]

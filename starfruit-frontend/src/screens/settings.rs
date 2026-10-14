@@ -2,7 +2,8 @@
 //! (Strawberry's `docs/gui/SCREENS.md`, mockup `04-settings.png`).
 //!
 //! Spread 0 holds Controls (left: the N64 controller, `assets/drawings/controller-controls.svg`,
-//! with a keycap per button for the keyboard and one for the gamepad layout every pad shares) and
+//! with a keycap per button for the keyboard and one for the gamepad layout every pad shares,
+//! the emulator keys, then the paks: what goes in every controller, and the Expansion Pak) and
 //! Screen & sound (right: picture size, Integer / Fill, volume; the picture is always 4:3),
 //! spread 1
 //! System, spread 2 Saves. The screen edits the
@@ -15,7 +16,7 @@
 
 use crate::debug_ui::{Hotkey, HotkeyMap};
 use crate::input::{bit, label as button_label};
-use crate::settings::{AudioMode, FfLimit, Pacing, PictureSize, ResumeMode, ScreenFit, Settings};
+use crate::settings::{AudioMode, FfLimit, Pacing, PakChoice, PictureSize, ResumeMode, ScreenFit, Settings};
 use crate::ui::canvas::{Canvas, Clip, round_rect_path, segs_to_path};
 use crate::ui::drawings::{self, Drawing, Geometry};
 use crate::ui::input::{Action, KeyMap, PadMap, UiInput, bindable, key_name, pad_button_name};
@@ -85,6 +86,8 @@ enum Item {
     OpenFolder,
     Resume,
     FrameQueue,
+    Pak,
+    ExpansionPak,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +240,8 @@ fn option_labels(item: Item, ctx: &SettingsCtx) -> Vec<String> {
         Item::Autosave => s(&["Every second", "Every 5 s", "Every 10 s"]),
         Item::Resume => s(&["Ask", "Always", "Off"]),
         Item::FrameQueue => s(&["2 fields", "Off"]),
+        Item::Pak => s(&["Rumble Pak", "Controller Pak", "None"]),
+        Item::ExpansionPak => s(&["On (8 MB)", "Off (4 MB)"]),
         Item::Device => {
             let mut v = vec!["Default".to_string()];
             v.extend(ctx.audio_devices.iter().cloned());
@@ -265,6 +270,8 @@ fn option_selected(item: Item, ctx: &SettingsCtx) -> Option<usize> {
         Item::Pacing => Some(st.pacing as usize),
         Item::Resume => Some(st.resume as usize),
         Item::FrameQueue => Some(usize::from(!st.frame_queue)),
+        Item::Pak => PakChoice::ALL.iter().position(|p| *p == st.pak),
+        Item::ExpansionPak => Some(usize::from(!st.expansion_pak)),
         Item::Autosave => match st.autosave_frames {
             60 => Some(0),
             300 => Some(1),
@@ -331,6 +338,7 @@ impl SettingsScreen {
                 v.push(Item::Key(Target::FastForward));
                 v.extend(HOT_LEFT.iter().map(|(h, _)| Item::Key(Target::Hot(*h))));
                 v.extend(HOT_RIGHT.iter().map(|(h, _)| Item::Key(Target::Hot(*h))));
+                v.extend([Item::Pak, Item::ExpansionPak]);
                 v.extend([Item::Picture, Item::Fit, Item::Volume]);
                 v
             }
@@ -449,6 +457,8 @@ impl SettingsScreen {
             Item::Autosave => st.autosave_frames = [60, 300, 600][i.min(2)],
             Item::Resume => st.resume = [ResumeMode::Ask, ResumeMode::Always, ResumeMode::Off][i.min(2)],
             Item::FrameQueue => st.frame_queue = i == 0,
+            Item::Pak => st.pak = PakChoice::ALL[i.min(PakChoice::ALL.len() - 1)],
+            Item::ExpansionPak => st.expansion_pak = i == 0,
             Item::Device => {
                 if i == 0 {
                     st.audio_device = None;
@@ -1040,10 +1050,10 @@ impl SettingsScreen {
             x0,
             y,
             cw.min(440.0),
-            "Click a keycap, then press the new key or pad button: the keyboard's first, then every gamepad's. The arrows push the stick (Left Shift: half way); a pad's sticks are the stick and the C buttons.",
+            "Click a keycap, then press the new key or pad button: the keyboard's first, then every gamepad's. The arrows push the stick (Left Shift: half way); a pad's sticks are the stick and the C buttons. The keyboard is player 1; players 2 to 4 are the second to fourth gamepads.",
             &reading,
             f::READING_LINE_HEIGHT,
-            3,
+            5,
         ) + 4.0;
         y += 26.0;
 
@@ -1124,6 +1134,30 @@ impl SettingsScreen {
             }
         }
         y += HOT_RIGHT.len().max(HOT_LEFT.len() + 1) as f32 * 26.0 + 4.0;
+
+        // the paks
+        y = self.option_item(
+            cv,
+            ctx,
+            Item::Pak,
+            1,
+            "Controller pak",
+            "In every controller. The Rumble Pak shakes the player's gamepad; a Controller Pak keeps a file per game and player.",
+            r,
+            y + 6.0,
+            0,
+        );
+        y = self.option_item(
+            cv,
+            ctx,
+            Item::ExpansionPak,
+            2,
+            "Expansion Pak",
+            "4 MB more memory, which a few games need and some use for more detail. Takes effect when a game starts; a save state made with the other setting does not load.",
+            r,
+            y,
+            0,
+        );
         y + 6.0
     }
 
@@ -1368,7 +1402,7 @@ impl SettingsScreen {
         let shown = cv.fonts.ellipsize_middle(&st, &here, w - 34.0 - 100.0);
         cv.text(x + 34.0 + 100.0, y1 + 26.0, &shown, &st);
         let y = y1 + 62.0;
-        let (_, y2) = self.item_begin(cv, x, y, w, 2, "Cartridge saves", "A game that saves to its cartridge's EEPROM keeps it in a .eep file of its own. Loading a save state never takes the save back in time.");
+        let (_, y2) = self.item_begin(cv, x, y, w, 2, "Cartridge saves", "A game that saves to its cartridge's EEPROM keeps it in a .eep file of its own, and each player's Controller Pak in a .mpk file. Loading a save state never takes them back in time.");
         y2 + 12.0
     }
 
@@ -1485,13 +1519,14 @@ mod tests {
             scr.update(&act(Action::Up), &mut ctx);
         }
         assert_eq!(scr.focus[0], 0, "clamped at the top");
-        // left page first (14 buttons x keyboard + pad, fast-forward, 9 emulator keys), then the
-        // right page
+        // left page first (14 buttons x keyboard + pad, fast-forward, 9 emulator keys, the two
+        // paks), then the right page
         let items = scr.items(&ctx);
-        assert_eq!(items.len(), 28 + 1 + 9 + 3);
-        assert_eq!(items[38], Item::Picture);
-        assert_eq!(&items[39..], &[Item::Fit, Item::Volume]);
-        for _ in 0..38 {
+        assert_eq!(items.len(), 28 + 1 + 9 + 2 + 3);
+        assert_eq!(&items[38..40], &[Item::Pak, Item::ExpansionPak]);
+        assert_eq!(items[40], Item::Picture);
+        assert_eq!(&items[41..], &[Item::Fit, Item::Volume]);
+        for _ in 0..40 {
             scr.update(&act(Action::Down), &mut ctx);
         }
         assert_eq!(scr.current_item(&ctx), Some(Item::Picture));
@@ -1661,6 +1696,42 @@ mod tests {
         assert_eq!(option_selected(Item::FrameQueue, &ctx), Some(1));
         assert_eq!(scr.update(&act(Action::Confirm), &mut ctx), SettingsOutcome::Changed, "Confirm wraps");
         assert!(ctx.settings.frame_queue);
+    }
+
+    #[test]
+    fn the_pak_and_expansion_pak_rows() {
+        let mut fx = Fix::new();
+        let mut scr = SettingsScreen::new();
+        let ctx = fx.ctx();
+        assert_eq!(option_labels(Item::Pak, &ctx), vec!["Rumble Pak", "Controller Pak", "None"]);
+        assert_eq!(option_selected(Item::Pak, &ctx), Some(0), "a Rumble Pak by default");
+        assert_eq!(option_selected(Item::ExpansionPak, &ctx), Some(0), "on by default");
+        goto(&mut scr, &mut fx, Item::Pak);
+        let mut ctx = fx.ctx();
+        assert_eq!(scr.update(&act(Action::Right), &mut ctx), SettingsOutcome::Changed);
+        assert_eq!(ctx.settings.pak, PakChoice::Controller);
+        scr.update(&act(Action::Right), &mut ctx);
+        assert_eq!(ctx.settings.pak, PakChoice::None);
+        assert_eq!(scr.update(&act(Action::Confirm), &mut ctx), SettingsOutcome::Changed, "Confirm wraps");
+        assert_eq!(ctx.settings.pak, PakChoice::Rumble);
+        scr.update(&act(Action::Down), &mut ctx);
+        assert_eq!(scr.current_item(&ctx), Some(Item::ExpansionPak));
+        assert_eq!(scr.update(&act(Action::Right), &mut ctx), SettingsOutcome::Changed);
+        assert!(!ctx.settings.expansion_pak);
+        // both rows are drawn, with a hit target per option, on the Controls page
+        let mut cv = Canvas::new(1280, 800, Fonts::new());
+        scr.render(&mut cv, &fx.ctx());
+        for (item, n) in [(Item::Pak, 3), (Item::ExpansionPak, 2)] {
+            let hits = scr.hits.iter().filter(|h| h.item == item && matches!(h.kind, HitKind::Option(_))).count();
+            assert_eq!(hits, n, "{item:?}");
+            assert!(scr.hits.iter().filter(|h| h.item == item).all(|h| h.page == 0), "{item:?}: the left page");
+        }
+        // the review render: the left page scrolled to the focused pak rows
+        scr.ensure_visible = true;
+        scr.render(&mut cv, &fx.ctx());
+        scr.render(&mut cv, &fx.ctx());
+        assert!(scr.scroll[0] > 0.0, "the rows are below the fold at 1280x800");
+        crate::render_tests::save_and_check("04-settings-paks", &cv);
     }
 
     #[test]

@@ -10,7 +10,8 @@
 //!
 //! Keyboard bindings are stored by key *name* (the text printed on the keycap, see
 //! [`crate::ui::input::key_name`]) because `minifb::Key` has no serde support. `[keymap]` is the
-//! keyboard, `[gamepad]` the layout every pad shares.
+//! keyboard (player 1's), `[gamepad]` the layout every pad shares and `gamepad_ports` optionally
+//! pins pads (gilrs UUIDs) to players 1-4 (Crabapple's scheme).
 //!
 //! The picture is always 4:3 (CORE-ABI v1.3): `picture` and `screen` choose only its size.
 
@@ -21,7 +22,7 @@ use crate::prefs::take;
 pub use crate::prefs::{Hidden, KeyBindings, PadBindings};
 use crate::ui::input::{KeyMap, PadMap, bindable, key_from_name, key_name};
 use anyhow::Result;
-use basket_app::pads::Ports;
+use basket_app::pads::{Ports, parse_uuid};
 use minifb::Key;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -165,6 +166,31 @@ pub enum Pacing {
     WallClock,
 }
 
+/// What is plugged into the bottom of every connected controller (`starfruit_core::pak::Pak`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PakChoice {
+    /// The Rumble Pak: the game shakes the player's gamepad.
+    #[default]
+    Rumble,
+    /// The Controller Pak: 32 KiB of saves per controller, kept on disk per game (`.mpk`).
+    Controller,
+    None,
+}
+
+impl PakChoice {
+    pub const ALL: [PakChoice; 3] = [PakChoice::Rumble, PakChoice::Controller, PakChoice::None];
+
+    pub fn pak(self) -> starfruit_core::pak::Pak {
+        use starfruit_core::pak::Pak;
+        match self {
+            PakChoice::Rumble => Pak::Rumble,
+            PakChoice::Controller => Pak::Controller,
+            PakChoice::None => Pak::None,
+        }
+    }
+}
+
 /// Every [`Hotkey`], in the order the settings file lists them.
 pub const ALL_HOTKEYS: [Hotkey; 10] = [
     Hotkey::Pause,
@@ -265,6 +291,14 @@ pub struct Settings {
     pub hotkeys: HotkeyBindings,
     /// Gamepad bindings, by gilrs button name; every pad uses them.
     pub gamepad: PadBindings,
+    /// gilrs UUIDs of the pads that drive players 1-4, in that order; pads not listed fill the
+    /// free players in connection order. Empty = connection order only.
+    pub gamepad_ports: Vec<String>,
+    /// What every connected controller has plugged in: "rumble", "controller" or "none".
+    pub pak: PakChoice,
+    /// The 4 MB Expansion Pak (8 MB of RDRAM); off, the console's own 4 MB. Applies when a game
+    /// starts; a save state made with the other size does not load.
+    pub expansion_pak: bool,
     /// Emulation runs up to 2 fields ahead of the display on its own thread (`runner`), so a
     /// heavy field does not drop a frame; off, each field is emulated just before it is shown
     /// (the lowest input lag, for fast machines).
@@ -299,6 +333,9 @@ impl Default for Settings {
             keymap: KeyBindings::from_keymap(&default_keymap()),
             hotkeys: HotkeyBindings::default(),
             gamepad: PadBindings::from_padmap(&default_padmap()),
+            gamepad_ports: Vec::new(),
+            pak: PakChoice::Rumble,
+            expansion_pak: true,
             frame_queue: true,
             resume: ResumeMode::Ask,
             library_tab: LibraryTab::All,
@@ -310,7 +347,7 @@ impl Default for Settings {
 }
 
 /// Every key this version writes.
-const KNOWN_KEYS: [&str; 16] = [
+const KNOWN_KEYS: [&str; 19] = [
     "picture",
     "screen",
     "ff_limit",
@@ -323,6 +360,9 @@ const KNOWN_KEYS: [&str; 16] = [
     "keymap",
     "hotkeys",
     "gamepad",
+    "gamepad_ports",
+    "pak",
+    "expansion_pak",
     "frame_queue",
     "resume",
     "library_tab",
@@ -360,6 +400,9 @@ impl Settings {
         field!(keymap);
         field!(hotkeys);
         field!(gamepad);
+        field!(gamepad_ports);
+        field!(pak);
+        field!(expansion_pak);
         field!(frame_queue);
         field!(resume);
         field!(library_tab);
@@ -447,9 +490,10 @@ impl Settings {
         self.gamepad = PadBindings::from_padmap(pm);
     }
 
-    /// One player: every pad drives the console.
+    /// The pads' port assignment: four players, `gamepad_ports` first (an unreadable UUID is
+    /// skipped), the rest in connection order.
     pub fn ports(&self) -> Ports {
-        Ports::Shared
+        Ports::Assigned { count: crate::input::PORTS, ids: self.gamepad_ports.iter().filter_map(|t| parse_uuid(t)).collect() }
     }
 }
 
@@ -491,7 +535,41 @@ mod tests {
         assert_eq!(s.hotkeys.keys["save_state"], "F5");
         assert_eq!(s.hotkeys.keys["load_state"], "F7");
         assert!(s.frame_queue, "the 2-field frame queue is on (docs/APP-NOTES.md)");
-        assert_eq!(s.ports(), Ports::Shared);
+        assert_eq!(s.ports(), Ports::Assigned { count: 4, ids: vec![] }, "four players, in connection order");
+        assert!(s.gamepad_ports.is_empty());
+        assert_eq!(s.pak, PakChoice::Rumble);
+        assert!(s.expansion_pak, "8 MB, as before the setting");
+    }
+
+    #[test]
+    fn ports_paks_and_the_expansion_pak_round_trip() {
+        let d = temp_dir("ports");
+        let p = d.join("settings.toml");
+        let mut s = Settings::default();
+        s.gamepad_ports = vec!["0123456789abcdef00010203040506ff".into(), "nope".into(), "01234567-89ab-cdef-0001-0203040506fe".into()];
+        s.pak = PakChoice::Controller;
+        s.expansion_pak = false;
+        s.save(&p).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("pak = \"controller\""), "{text}");
+        assert!(text.contains("expansion_pak = false"), "{text}");
+        let back = Settings::load(&p);
+        assert_eq!(back, s);
+        let Ports::Assigned { count, ids } = back.ports() else { panic!("assigned ports") };
+        assert_eq!(count, 4);
+        assert_eq!(ids.len(), 2, "the unreadable UUID is skipped");
+        assert_eq!(ids[0][15], 0xFF);
+        assert_eq!(ids[1][15], 0xFE);
+        assert_eq!(
+            PakChoice::ALL.map(PakChoice::pak),
+            [starfruit_core::pak::Pak::Rumble, starfruit_core::pak::Pak::Controller, starfruit_core::pak::Pak::None]
+        );
+        std::fs::write(&p, "pak = \"none\"\n").unwrap();
+        assert_eq!(Settings::load(&p).pak, PakChoice::None);
+        std::fs::write(&p, "pak = \"transfer\"\nexpansion_pak = 3\n").unwrap();
+        let bad = Settings::load(&p);
+        assert_eq!((bad.pak, bad.expansion_pak), (PakChoice::Rumble, true), "malformed values default");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
