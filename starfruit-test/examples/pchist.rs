@@ -1,0 +1,116 @@
+//! A hot-PC histogram over a window of fields: `pchist <rom> <from> <to> [top]`. Runs fields
+//! 0..from normally, then steps fields from..to one instruction at a time, counting each PC and
+//! each load's address (kseg0/kseg1 only), and prints the per-field counts, the top PCs with
+//! their disassembly and the top load addresses. Diagnostic only (M8's idle-detection survey).
+
+use starfruit_core::cpu::disasm::disasm;
+use starfruit_core::cpu::{Bus, Size};
+use std::collections::HashMap;
+
+fn peek(n64: &mut starfruit_core::N64, pc: u64) -> u32 {
+    let v = pc as u32;
+    if v >> 29 == 4 || v >> 29 == 5 { n64.sys.read(v & 0x1FFF_FFFF, Size::Word).map_or(0, |x| x as u32) } else { 0 }
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let rom = &a[1];
+    let from: u32 = a[2].parse().unwrap();
+    let to: u32 = a[3].parse().unwrap();
+    let top: usize = a.get(4).map_or(60, |x| x.parse().unwrap());
+    let mut n64 = starfruit_core::N64::new(starfruit_test::open(std::path::Path::new(rom)).unwrap(), true);
+    for _ in 0..from {
+        n64.run_frame();
+    }
+    if let Ok(d) = std::env::var("DIS") {
+        // DIS=lo-hi,lo-hi: disassemble kseg0 ranges after `from` fields.
+        for r in d.split(',') {
+            let (lo, hi) = r.split_once('-').unwrap();
+            let (lo, hi) = (u32::from_str_radix(lo, 16).unwrap(), u32::from_str_radix(hi, 16).unwrap());
+            println!("--- {lo:08x}-{hi:08x}");
+            for pc in (lo..hi).step_by(4) {
+                let op = peek(&mut n64, pc as u64);
+                println!("{pc:08x}  {op:08x}  {}", disasm(op, pc));
+            }
+        }
+        return;
+    }
+    if let Ok(w) = std::env::var("WATCH") {
+        // WATCH=addr: every store to that word over the window (pc, value, field, cause/status).
+        let w = u32::from_str_radix(&w, 16).unwrap() & 0x1FFF_FFFC;
+        for f in from..to {
+            n64.sys.frame_done = false;
+            let limit = n64.sys.cycles + 2 * starfruit_core::system::CYCLES_PER_FRAME_PAL;
+            while !n64.sys.frame_done && n64.sys.cycles < limit {
+                let pc = n64.cpu.pc;
+                let op = peek(&mut n64, pc);
+                let o = op >> 26;
+                let store = matches!(o, 0x28 | 0x29 | 0x2B | 0x2A | 0x2E | 0x3F | 0x2C | 0x2D);
+                let before = n64.sys.read(w, Size::Word).map_or(0, |x| x as u32);
+                n64.step();
+                let after = n64.sys.read(w, Size::Word).map_or(0, |x| x as u32);
+                if after != before {
+                    println!("field {f} pc {:08x} {} {:08x} -> {:08x} cycles {}", pc as u32, if store { "store" } else { "OTHER (dma/rsp)" }, before, after, n64.sys.cycles);
+                }
+            }
+            n64.frames += 1;
+        }
+        return;
+    }
+    if std::env::var_os("REAL").is_some() {
+        // The real loop (`run_frame`, idle fast path included): per-field stepped and idle counts.
+        for f in from..to {
+            let (r0, i0) = (n64.cpu.retired, n64.cpu.idle_retired);
+            n64.run_frame();
+            println!("field {f}: stepped {} idle {} pc {:08x} sp_status {:08x}", n64.cpu.retired - r0 - (n64.cpu.idle_retired - i0), n64.cpu.idle_retired - i0, n64.cpu.pc as u32, n64.sys.sp.status);
+        }
+        return;
+    }
+    let mut pcs: HashMap<u32, u64> = HashMap::new();
+    let mut loads: HashMap<u32, u64> = HashMap::new();
+    let mut load_pc: HashMap<(u32, u32), u64> = HashMap::new();
+    for f in from..to {
+        let (r0, i0, c0) = (n64.cpu.retired, n64.cpu.idle_retired, n64.sys.cycles);
+        n64.sys.frame_done = false;
+        let limit = n64.sys.cycles + 2 * starfruit_core::system::CYCLES_PER_FRAME_PAL;
+        while !n64.sys.frame_done && n64.sys.cycles < limit {
+            let pc = n64.cpu.pc;
+            *pcs.entry(pc as u32).or_default() += 1;
+            let op = peek(&mut n64, pc);
+            let o = op >> 26;
+            if (0x20..=0x27).contains(&o) || o == 0x37 || o == 0x31 || o == 0x35 {
+                let base = n64.cpu.r[((op >> 21) & 31) as usize];
+                let addr = base.wrapping_add(op as u16 as i16 as i64 as u64) as u32;
+                *loads.entry(addr).or_default() += 1;
+                *load_pc.entry((pc as u32, addr)).or_default() += 1;
+            }
+            n64.step();
+        }
+        n64.frames += 1;
+        println!(
+            "field {f}: retired {} idle {} cycles {}",
+            n64.cpu.retired - r0,
+            n64.cpu.idle_retired - i0,
+            n64.sys.cycles - c0
+        );
+    }
+    let total: u64 = pcs.values().sum();
+    let mut v: Vec<_> = pcs.into_iter().collect();
+    v.sort_by(|x, y| y.1.cmp(&x.1));
+    println!("\n{total} instructions; top PCs:");
+    let mut cum = 0;
+    for (pc, n) in v.iter().take(top) {
+        cum += n;
+        let op = peek(&mut n64, *pc as u64);
+        println!("{pc:08x} {n:>9} {:5.2}% cum {:5.1}%  {op:08x}  {}", *n as f64 * 100.0 / total as f64, cum as f64 * 100.0 / total as f64, disasm(op, *pc));
+    }
+    let mut l: Vec<_> = loads.into_iter().collect();
+    l.sort_by(|x, y| y.1.cmp(&x.1));
+    println!("\ntop load addresses:");
+    for (addr, n) in l.iter().take(30) {
+        let mut who: Vec<_> = load_pc.iter().filter(|((_, a), _)| a == addr).map(|((p, _), c)| (*p, *c)).collect();
+        who.sort_by(|x, y| y.1.cmp(&x.1));
+        let who: Vec<String> = who.iter().take(4).map(|(p, c)| format!("{p:08x}x{c}")).collect();
+        println!("{addr:08x} {n:>9}  {}", who.join(" "));
+    }
+}

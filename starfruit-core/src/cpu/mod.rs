@@ -149,7 +149,18 @@ pub struct Cpu {
     /// The address of the last `beq x,x,-1` executed: a candidate idle loop (`N64::idle`).
     #[cfg_attr(feature = "savestate", serde(skip, default = "never"))]
     pub idle_hint: u64,
+    /// The target of the last short backward branch taken: a candidate fixed-point loop
+    /// (`N64::spin`), and whether it was tried and found not to be one (not tried again until
+    /// another loop's branch moves the hint).
+    #[cfg_attr(feature = "savestate", serde(skip, default = "never"))]
+    pub spin_hint: u64,
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    pub spin_tried: bool,
 }
+
+/// The longest fixed-point loop `N64::spin` looks at, in instructions (the branch's delay slot
+/// included).
+pub const SPIN_MAX: u32 = 16;
 
 #[cfg(feature = "savestate")]
 fn yes() -> bool {
@@ -192,6 +203,8 @@ impl Default for Cpu {
             fetch_page: FetchPage::default(),
             cached: true,
             idle_hint: u64::MAX,
+            spin_hint: u64::MAX,
+            spin_tried: false,
         }
     }
 }
@@ -242,6 +255,16 @@ impl Cpu {
         self.delay_slot = true;
         if taken {
             self.next_pc = target;
+            self.hint_spin(target);
+        }
+    }
+
+    /// A taken branch to `target`: a short backward one moves the fixed-point loop hint.
+    #[inline(always)]
+    fn hint_spin(&mut self, target: u64) {
+        if target != self.spin_hint && self.cur.pc.wrapping_sub(target) < 4 * SPIN_MAX as u64 {
+            self.spin_hint = target;
+            self.spin_tried = false;
         }
     }
 
@@ -251,6 +274,7 @@ impl Cpu {
         if taken {
             self.delay_slot = true;
             self.next_pc = target;
+            self.hint_spin(target);
         } else {
             self.pc = self.next_pc;
             self.next_pc = self.pc.wrapping_add(4);
@@ -326,6 +350,58 @@ impl Cpu {
         let op = u32::from_be_bytes(w[..4].try_into().unwrap());
         let slot = u32::from_be_bytes(w[4..].try_into().unwrap());
         p + 8 <= 0x03F0_0000 && op & 0xFC00_FFFF == 0x1000_FFFF && (op >> 21) & 31 == (op >> 16) & 31 && slot == 0
+    }
+
+    /// Whether the instruction at `pc` may be part of a fixed-point loop (`N64::spin`): fetched
+    /// from plain RDRAM through the cached fetch page, and one of the integer ALU, compare,
+    /// LUI and branch instructions (never a branch-and-link, a trap-on-overflow or a jump), or a
+    /// load whose address, from the registers now, is unmapped (KSEG0/KSEG1) and in plain RDRAM
+    /// proper (not the RDRAM registers, the cartridge, the RCP, the PIF or ISViewer). Everything
+    /// else (stores, COP0/COP1/COP2, multiply/divide, LL/SC, CACHE, SYNC, syscalls) disqualifies.
+    /// These read only GPRs, HI/LO and RDRAM, write only GPRs, and take one PClock.
+    pub fn spin_op_ok<B: Bus>(&self, bus: &B, pc: u64) -> bool {
+        let f = self.fetch_page;
+        if !(self.cached
+            && pc >> 12 == f.vpage
+            && self.cop0.status == f.status
+            && self.cop0.asid() == f.asid
+            && self.tlb.generation == f.tlb
+            && !self.cop0.reverse_endian())
+        {
+            return false;
+        }
+        let p = f.ppage | (pc as u32 & 0xFFF);
+        let Some(w) = bus.ram_bytes(p, 4) else { return false };
+        let op = u32::from_be_bytes(w.try_into().unwrap());
+        let load = |size: usize| {
+            let base = self.r[((op >> 21) & 31) as usize];
+            let va = base.wrapping_add(sext16(op));
+            // 32-bit KSEG0/KSEG1: sign-extended 8000_0000h-BFFF_FFFFh.
+            va == sx32(va) && (va as u32) >> 30 == 2 && bus.ram_bytes(va as u32 & 0x1FFF_FFFF, size).is_some()
+        };
+        match op >> 26 {
+            0x00 => matches!(
+                op & 63,
+                0x00 | 0x02 | 0x03 | 0x04 | 0x06 | 0x07 | 0x10 | 0x12 | 0x14 | 0x16 | 0x17 | 0x21 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x2A | 0x2B | 0x2D | 0x2F | 0x38 | 0x3A | 0x3B | 0x3C | 0x3E | 0x3F
+            ),
+            0x01 => matches!((op >> 16) & 31, 0x00..=0x03),
+            0x04..=0x07 | 0x09..=0x0F | 0x14..=0x17 | 0x19 => true,
+            0x20 | 0x24 => load(1),
+            0x21 | 0x25 => load(2),
+            0x23 | 0x27 => load(4),
+            0x37 => load(8),
+            _ => false,
+        }
+    }
+
+    /// Accounts for `n` instructions of a fixed-point loop (`N64::spin`) that came back to its
+    /// start with nothing changed: exactly as `step` would have run them, one PClock each, with
+    /// no interrupt taken (the caller checked); the registers, PC and the last instruction stay.
+    pub fn skip_spin(&mut self, n: u64) {
+        self.cop0.advance_random(n);
+        self.cop0.tick(n as u32);
+        self.retired += n;
+        self.idle_retired += n;
     }
 
     /// Accounts for `n` instructions of the idle loop at `pc` (with no branch pending), exactly

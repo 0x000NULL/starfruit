@@ -217,6 +217,9 @@ impl N64 {
             if self.cpu.pc == self.cpu.idle_hint && !self.reference && self.idle(limit) {
                 continue;
             }
+            if self.cpu.pc == self.cpu.spin_hint && !self.cpu.spin_tried && !self.reference && self.spin(limit) {
+                continue;
+            }
             self.step();
         }
         self.frames += 1;
@@ -256,6 +259,76 @@ impl N64 {
             }
         }
         self.cpu.skip_idle(n);
+        true
+    }
+
+    /// The fixed-point loop fast path (M8), for spins on RDRAM such as Super Mario 64's "wait
+    /// N fields" (`while (*count < n);`, which only an interrupt handler's store ends). At the
+    /// target `l` of a short backward branch (`Cpu::spin_hint`), with the RSP halted and no
+    /// interrupt pending, one iteration is run for real, instruction by instruction, each one
+    /// allowed by `Cpu::spin_op_ok` (no stores; loads from plain RDRAM only) and taking one
+    /// PClock, until the PC is back at `l` with no branch pending. If the GPRs, HI and LO are then
+    /// what they were, the iteration is a fixed point: memory cannot change while the CPU only
+    /// loads, the RSP is halted and no timed event runs (`next_event` is the soonest of the VI
+    /// line, the PI, SI and SP DMA completions and the AI buffer's end: everything else that
+    /// writes RDRAM or MI_INTR), so every later iteration repeats it exactly until an interrupt.
+    /// Whole iterations are then accounted for at once, bounded as `idle` bounds the idle loop:
+    /// just before the next event, Count reaching Compare, or the frame's limit. A loop that is
+    /// not a fixed point (a count, a copy) is marked tried and not looked at again until another
+    /// loop moves the hint. Returns false when it ran nothing.
+    fn spin(&mut self, limit: u64) -> bool {
+        let l = self.cpu.pc;
+        if self.cpu.delay_slot || self.cpu.next_pc != l.wrapping_add(4) || self.sys.sp.status & SP_HALTED == 0 {
+            return false;
+        }
+        // The trial iteration runs no event and reaches no Compare, so nothing but the CPU moves.
+        let now = self.sys.cycles;
+        let max = cpu::SPIN_MAX as u64;
+        if now + max >= self.sys.next_event().min(limit) || self.cpu.cop0.pclocks_before_compare() <= max {
+            return false;
+        }
+        self.cpu.cop0.set_ip2(self.sys.irq());
+        if self.cpu.cop0.interrupt_pending() {
+            return false;
+        }
+        let (r, hi, lo) = (self.cpu.r, self.cpu.hi, self.cpu.lo);
+        let mut k = 0;
+        loop {
+            let pc = self.cpu.pc;
+            if !self.cpu.spin_op_ok(&self.sys, pc) {
+                self.cpu.spin_tried = true;
+                return k > 0;
+            }
+            let before = self.sys.cycles;
+            self.cpu.step(&mut self.sys); // the RSP is halted: `step`'s RSP call would do nothing
+            k += 1;
+            if self.sys.cycles != before + 1 {
+                self.cpu.spin_tried = true;
+                return true;
+            }
+            let pc = self.cpu.pc;
+            if pc == l && !self.cpu.delay_slot && self.cpu.next_pc == l.wrapping_add(4) {
+                break;
+            }
+            if pc.wrapping_sub(l) >= 4 * max || k >= max {
+                // Left the loop (it ended), or longer than a spin.
+                return true;
+            }
+        }
+        if self.cpu.r != r || self.cpu.hi != hi || self.cpu.lo != lo {
+            self.cpu.spin_tried = true;
+            return true;
+        }
+        let now = self.sys.cycles;
+        let n = (self.sys.next_event().saturating_sub(now + 1))
+            .min(limit.saturating_sub(now))
+            .min(self.cpu.cop0.pclocks_before_compare())
+            .min(u32::MAX as u64);
+        let n = n - n % k;
+        if n > 0 {
+            self.cpu.skip_spin(n);
+            self.sys.cycles += n;
+        }
         true
     }
 
@@ -327,5 +400,168 @@ impl N64 {
     /// `vi_output` with an interlaced picture's other field kept from `prev` (`vi::weave`).
     pub fn vi_output_weave(&self, prev: &Frame) -> Frame {
         vi::weave(vi::output(&self.sys), prev, self.sys.vi.field)
+    }
+}
+
+#[cfg(test)]
+mod spin_tests {
+    //! The fixed-point loop fast path (`N64::spin`) against the reference interpreter on
+    //! synthetic programs: a spin on an RDRAM word that a Count/Compare interrupt handler bumps
+    //! (skipped, and exact), and loops that must never be skipped (a count, a store).
+
+    use super::*;
+
+    const ZERO: u32 = 0;
+    const AT: u32 = 1;
+    const V0: u32 = 2;
+    const A0: u32 = 4;
+    const T0: u32 = 8;
+    const T1: u32 = 9;
+    const T7: u32 = 15;
+    const S0: u32 = 16;
+    const K0: u32 = 26;
+    const K1: u32 = 27;
+
+    fn i(op: u32, rs: u32, rt: u32, imm: i32) -> u32 {
+        op << 26 | rs << 21 | rt << 16 | (imm as u32 & 0xFFFF)
+    }
+    fn r(rs: u32, rt: u32, rd: u32, funct: u32) -> u32 {
+        rs << 21 | rt << 16 | rd << 11 | funct
+    }
+    fn lui(rt: u32, imm: u32) -> u32 {
+        i(0x0F, 0, rt, imm as i32)
+    }
+    fn addiu(rt: u32, rs: u32, imm: i32) -> u32 {
+        i(0x09, rs, rt, imm)
+    }
+    fn lw(rt: u32, off: i32, base: u32) -> u32 {
+        i(0x23, base, rt, off)
+    }
+    fn sw(rt: u32, off: i32, base: u32) -> u32 {
+        i(0x2B, base, rt, off)
+    }
+    const NOP: u32 = 0;
+    const ERET: u32 = 0x4200_0018;
+    fn j(target: u32) -> u32 {
+        2 << 26 | (target >> 2 & 0x03FF_FFFF)
+    }
+    fn mfc0(rt: u32, rd: u32) -> u32 {
+        0x10 << 26 | rt << 16 | rd << 11
+    }
+    fn mtc0(rt: u32, rd: u32) -> u32 {
+        0x10 << 26 | 4 << 21 | rt << 16 | rd << 11
+    }
+
+    /// The program's start (KSEG0), the word the handler bumps, and Count increments between
+    /// interrupts.
+    const START: u32 = 0x8010_0000;
+    const PERIOD: i32 = 0x2_0000;
+
+    /// A machine running `body` from START with v0 = the counter's address, a0 = 3, t0 and t1
+    /// set, and a Count/Compare interrupt handler that bumps the counter every PERIOD increments.
+    fn machine(body: &[u32], reference: bool) -> N64 {
+        let mut rom = vec![0u8; 0x2000];
+        rom[0] = 0x80;
+        let mut n64 = N64::new(Cart::new(rom).unwrap(), true);
+        n64.set_reference(reference);
+        let handler = [
+            lui(K0, 0x8020),
+            lw(K1, 0, K0),
+            addiu(K1, K1, 1),
+            sw(K1, 0, K0),
+            mfc0(K1, 9),
+            lui(K0, (PERIOD >> 16) as u32),
+            r(K1, K0, K1, 0x21), // addu k1, k1, k0
+            mtc0(K1, 11),
+            ERET,
+        ];
+        let mut prologue = vec![lui(V0, 0x8020), addiu(A0, ZERO, 3), lui(T0, 0x0004), addiu(T1, ZERO, 7)];
+        prologue.extend_from_slice(body);
+        let mem = &mut n64.sys.rdram.mem;
+        for (at, code) in [(0x180usize, &handler[..]), (0x10_0000, &prologue[..])] {
+            for (k, w) in code.iter().enumerate() {
+                mem[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_be_bytes());
+            }
+        }
+        mem[0x20_0000..0x20_0004].fill(0);
+        n64.sys.rdram.plain = true;
+        assert!(n64.sys.sp.status & SP_HALTED != 0);
+        n64.cpu.jump(START as i32 as i64 as u64);
+        n64.cpu.cop0.cause = 0;
+        n64.cpu.cop0.status = 1 << 15 | 1; // IM7, IE; kernel, 32-bit, BEV clear
+        n64.cpu.cop0.compare = n64.cpu.cop0.count.wrapping_add(PERIOD as u32);
+        n64
+    }
+
+    /// Runs `body` fast and under the reference interpreter, field by field: the same CPU state
+    /// and time at every field. Returns the fast machine's instructions accounted for without
+    /// being executed, and the main loop's laps (s0).
+    fn lockstep(body: &[u32], fields: u32) -> (u64, u64) {
+        let (mut fast, mut reference) = (machine(body, false), machine(body, true));
+        let state = |n: &N64| {
+            (n.cpu.r, n.cpu.hi, n.cpu.lo, n.cpu.pc, n.cpu.next_pc, n.cpu.retired, n.cpu.cop0.count, n.cpu.cop0.random, n.cpu.cop0.cause, n.sys.cycles)
+        };
+        for f in 0..fields {
+            fast.run_frame();
+            reference.run_frame();
+            assert_eq!(state(&fast), state(&reference), "field {f}");
+            assert_eq!(fast.sys.rdram.mem[0x20_0000..0x20_0010], reference.sys.rdram.mem[0x20_0000..0x20_0010], "field {f}");
+        }
+        (fast.cpu.idle_retired, fast.cpu.r[S0 as usize])
+    }
+
+    /// The program's words from START: the 4-word prologue, then `body` (index 4 on).
+    fn at(k: u32) -> u32 {
+        START + 4 * k
+    }
+
+    /// `*v0 = 0; while (*v0 < 3);` (Super Mario 64's wait at 80317914h), then s0++ and again.
+    #[test]
+    fn a_spin_on_rdram_is_skipped_exactly() {
+        let body = [
+            sw(ZERO, 0, V0),           // 4: the wait
+            lw(T7, 0, V0),             // 5
+            r(T7, A0, AT, 0x2A),       // 6: L: slt at, t7, a0
+            i(0x15, AT, ZERO, -2),     // 7: bnel at, zero, L
+            lw(T7, 0, V0),             // 8: (delay slot)
+            addiu(S0, S0, 1),          // 9
+            j(at(4)),                  // 10
+            NOP,                       // 11
+        ];
+        let (skipped, laps) = lockstep(&body, 12);
+        assert!(laps >= 3, "the spin ends at every third interrupt: {laps} laps");
+        assert!(skipped > 1_000_000, "the spin was skipped: {skipped}");
+    }
+
+    /// A count down is not a fixed point, and a loop that stores is never looked at, even
+    /// though its registers repeat: neither is skipped, and both stay exact.
+    #[test]
+    fn counts_and_stores_are_never_skipped() {
+        let count = [
+            lui(T0, 0x0004),           // 4
+            addiu(T0, T0, -1),         // 5: L
+            i(0x05, T0, ZERO, -2),     // 6: bne t0, zero, L
+            NOP,                       // 7
+            addiu(S0, S0, 1),          // 8
+            j(at(4)),                  // 9
+            NOP,                       // 10
+        ];
+        let (skipped, laps) = lockstep(&count, 6);
+        assert_eq!(skipped, 0);
+        assert!(laps > 0);
+        let store = [
+            sw(ZERO, 0, V0),           // 4
+            sw(T1, 4, V0),             // 5: L
+            lw(T7, 0, V0),             // 6
+            r(T7, A0, AT, 0x2A),       // 7: slt at, t7, a0
+            i(0x05, AT, ZERO, -4),     // 8: bne at, zero, L
+            NOP,                       // 9
+            addiu(S0, S0, 1),          // 10
+            j(at(4)),                  // 11
+            NOP,                       // 12
+        ];
+        let (skipped, laps) = lockstep(&store, 12);
+        assert_eq!(skipped, 0);
+        assert!(laps >= 3);
     }
 }
