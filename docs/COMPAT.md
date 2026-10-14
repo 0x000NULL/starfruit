@@ -287,6 +287,25 @@ the batch (one per DP run) whose draws may write it, from the draw's first row t
 and an access waits only for that batch: Ocarina of Time reads its Z buffer's first pixel from
 the CPU each frame (12C700h), which waits for the draws reaching row 0, not the whole frame.
 
+M8 added three more, all exact and all off under the reference:
+- **Fixed-point loops** (`N64::spin`): a short backward loop (at most 16 instructions) that only
+  loads from plain RDRAM and computes, with the RSP halted, is run for one real iteration; if
+  that leaves the GPRs, HI and LO as they were, nothing but an interrupt can end it, and whole
+  iterations are accounted for at once up to the same bounds as the idle loop. Found by shape,
+  not address (SM64's "wait N fields" at 80317914h takes it). Loop starts found not to be one
+  are skipped for the rest of the field.
+- **The block executor** (`cpu/block.rs`, the cached interpreter): with the RSP halted, straight
+  lines of instructions from RDRAM, cached by physical address and checked against RDRAM on
+  every entry (so a write by anyone is seen), run without the per-instruction fetch, interrupt
+  check and time keeping, within the PClocks before the next timed event or Compare; it stops
+  before COP0 writes, Count/Random reads, LL/SC, LDL-type and non-RDRAM accesses (which `step`
+  runs) and after an exception or a store into the running block. `tests/titles.rs` and the
+  core's synthetic tests (a spin ended by an interrupt, loops that must not be skipped, code that
+  rewrites itself) hold it to the reference.
+- **The RDP guard's prune**: the workers publish their finished batch without the lock, and the
+  guard drops the marks as soon as it moves, so an idle RDP costs the CPU's RDRAM accesses
+  nothing.
+
 ## Audio (M4)
 
 The AI is modelled as n64brew describes it: a DMA from RDRAM into the DAC with two buffers, the

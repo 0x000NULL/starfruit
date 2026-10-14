@@ -14,6 +14,7 @@
 //! Time: each instruction costs one PClock (93.75 MHz) plus whatever the bus adds; Count runs
 //! at half that rate.
 
+pub mod block;
 pub mod cop0;
 pub mod cop1;
 pub mod disasm;
@@ -82,6 +83,11 @@ pub trait Bus {
     /// `n` bytes of RDRAM at `paddr` as plain bytes, when reading them is exactly a read of these
     /// bytes with no side effects, stall or wait: instruction fetches then read them directly.
     fn ram_bytes(&self, _paddr: u32, _n: usize) -> Option<&[u8]> {
+        None
+    }
+    /// `n` bytes of RDRAM at `paddr` to store into, when a store there is exactly a write of
+    /// these bytes with no other effect (after waiting for whatever may still write them).
+    fn ram_mut(&mut self, _paddr: u32, _n: usize) -> Option<&mut [u8]> {
         None
     }
 }
@@ -156,6 +162,21 @@ pub struct Cpu {
     pub spin_hint: u64,
     #[cfg_attr(feature = "savestate", serde(skip))]
     pub spin_tried: bool,
+    /// Loop starts found not to be fixed-point loops this field: the hint skips them, so nested
+    /// loops that take turns do not each get tried again at every turn (`N64::run_frame` clears
+    /// it every field, so code loaded over them is looked at again).
+    #[cfg_attr(feature = "savestate", serde(skip, default = "no_rejects"))]
+    pub spin_rejects: [u64; 8],
+    /// Of `retired`, those the block executor ran (the bench's profile).
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    pub block_retired: u64,
+
+    /// Exceptions raised so far (the block executor stops at one).
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    raised: u64,
+    /// The block executor's cache (`block`).
+    #[cfg_attr(feature = "savestate", serde(skip))]
+    blocks: block::Blocks,
 }
 
 /// The longest fixed-point loop `N64::spin` looks at, in instructions (the branch's delay slot
@@ -170,6 +191,10 @@ fn yes() -> bool {
 #[cfg(feature = "savestate")]
 fn never() -> u64 {
     u64::MAX
+}
+
+fn no_rejects() -> [u64; 8] {
+    [u64::MAX; 8]
 }
 
 /// The instruction now executing, for exceptions raised by it.
@@ -205,6 +230,10 @@ impl Default for Cpu {
             idle_hint: u64::MAX,
             spin_hint: u64::MAX,
             spin_tried: false,
+            spin_rejects: no_rejects(),
+            block_retired: 0,
+            raised: 0,
+            blocks: block::Blocks::default(),
         }
     }
 }
@@ -262,10 +291,17 @@ impl Cpu {
     /// A taken branch to `target`: a short backward one moves the fixed-point loop hint.
     #[inline(always)]
     fn hint_spin(&mut self, target: u64) {
-        if target != self.spin_hint && self.cur.pc.wrapping_sub(target) < 4 * SPIN_MAX as u64 {
+        if target != self.spin_hint && self.cur.pc.wrapping_sub(target) < 4 * SPIN_MAX as u64 && !self.spin_rejects.contains(&target) {
             self.spin_hint = target;
             self.spin_tried = false;
         }
+    }
+
+    /// The loop at the spin hint is not a fixed-point loop: not tried again this field.
+    pub fn reject_spin(&mut self) {
+        self.spin_tried = true;
+        self.spin_rejects.rotate_right(1);
+        self.spin_rejects[0] = self.spin_hint;
     }
 
     /// A branch-likely: when not taken, the delay slot is skipped.
@@ -283,6 +319,7 @@ impl Cpu {
 
     /// Raises an exception for the instruction now executing.
     fn raise(&mut self, exc: Exc) {
+        self.raised += 1;
         let Cur { pc, delay } = self.cur;
         let vector = self.cop0.enter(exc, pc, delay);
         self.jump(vector);

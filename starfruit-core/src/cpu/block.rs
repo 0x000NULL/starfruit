@@ -1,0 +1,373 @@
+//! The block executor (M8's cached interpreter): runs a straight line of instructions from RDRAM
+//! without `step`'s per-instruction fetch, interrupt check and time keeping, exactly as `step`
+//! would have run them. The plain interpreter stays the reference (`Cpu::cached` false).
+//!
+//! A block is up to `BLOCK_MAX` words from one physical page, ending after a branch's delay
+//! slot, kept in a direct-mapped cache by physical address with its words and each word's kind.
+//! Nothing invalidates it: every entry compares the cached words with RDRAM (and checks that no
+//! RDP draw is pending there), so any writer (the CPU, a DMA, the RDP) is caught; a store into
+//! the block running ends it after the store.
+//!
+//! The caller gives a budget of PClocks in which nothing outside the CPU happens: no timed event
+//! (`System::next_event`), Count does not reach Compare, the RSP is halted. Within it, the
+//! interrupt line and Cause cannot change except through the CPU, so the per-instruction checks
+//! `step` makes are all false and are made once, at entry. Each instruction runs through
+//! `execute` with the PC fields `step` would set; Random, Count, the retired count and the
+//! machine's time are advanced once at the end by the instructions and PClocks run. The block
+//! stops before any instruction whose effect could depend on the time or change the interrupt
+//! line (COP0, CACHE, LL/SC, a load or store that is not to plain RDRAM, or would fault), which
+//! `step` then runs; and after any exception, a store into the block, or a leave of the
+//! straight line (a taken branch, a skipped delay slot).
+
+use super::{Access, Bus, Cpu, Cur, FetchPage, sext16, sx32};
+
+/// The longest block, in instructions.
+pub const BLOCK_MAX: usize = 32;
+/// Blocks in the cache (direct mapped by physical word address).
+const SETS: usize = 1 << 13;
+/// The most PClocks one instruction takes inside a block: DDIV's 1 + 67, the FPU's at most 58.
+pub const MAX_COST: u64 = 80;
+
+/// A word's kind: the low 4 bits are an access size, with these flags.
+const PLAIN: u8 = 0;
+const LOAD: u8 = 0x10;
+const STORE: u8 = 0x20;
+/// LWL/LWR/SWL/SWR: the aligned word around the address.
+const WORD_OF: u8 = 0x40;
+const STOP: u8 = 0x80;
+
+/// One block: `n` words from `paddr` (`u32::MAX`: empty), also as the bytes RDRAM holds.
+#[derive(Clone)]
+struct Block {
+    paddr: u32,
+    n: u8,
+    words: [u32; BLOCK_MAX],
+    bytes: [u8; 4 * BLOCK_MAX],
+    kinds: [u8; BLOCK_MAX],
+}
+
+impl Default for Block {
+    fn default() -> Block {
+        Block { paddr: u32::MAX, n: 0, words: [0; BLOCK_MAX], bytes: [0; 4 * BLOCK_MAX], kinds: [0; BLOCK_MAX] }
+    }
+}
+
+/// The block cache (allocated on first use).
+#[derive(Clone, Default)]
+pub struct Blocks {
+    sets: Vec<Block>,
+}
+
+/// What the block executor makes of `op`.
+fn kind(op: u32) -> u8 {
+    match op >> 26 {
+        // MFC0/DMFC0 of anything but Count and Random read nothing that moves in a block (Cause's
+        // IP bits are constant within the budget); the rest of COP0 (MTC0, ERET, TLB ops) can
+        // change the interrupt line or the fetch page.
+        0x10 if (op >> 21) & 31 <= 1 && !matches!((op >> 11) & 31, 1 | 9) => PLAIN,
+        // COP0, LDL/LDR/SDL/SDR, LL/LLD/SC/SCD. (CACHE only checks for a fault: plain.)
+        0x10 | 0x1A | 0x1B | 0x2C | 0x2D | 0x30 | 0x34 | 0x38 | 0x3C => STOP,
+        0x20 | 0x24 => LOAD | 1,
+        0x21 | 0x25 => LOAD | 2,
+        0x23 | 0x27 | 0x31 => LOAD | 4,
+        0x37 | 0x35 => LOAD | 8,
+        0x22 | 0x26 => LOAD | WORD_OF | 4,
+        0x28 => STORE | 1,
+        0x29 => STORE | 2,
+        0x2B | 0x39 => STORE | 4,
+        0x3F | 0x3D => STORE | 8,
+        0x2A | 0x2E => STORE | WORD_OF | 4,
+        _ => PLAIN,
+    }
+}
+
+/// Whether `op` is a branch or jump (its delay slot ends the block).
+fn is_branch(op: u32) -> bool {
+    match op >> 26 {
+        0x00 => matches!(op & 0x3F, 0x08 | 0x09),
+        0x01 => matches!((op >> 16) & 31, 0x00..=0x03 | 0x10..=0x13),
+        0x02..=0x07 | 0x14..=0x17 => true,
+        0x11 => (op >> 21) & 31 == 8,
+        _ => false,
+    }
+}
+
+impl Cpu {
+    /// `translate` for a load or store, with KSEG0/KSEG1 in kernel mode done here.
+    #[inline(always)]
+    fn translate_data(&mut self, va: u64, store: bool) -> Option<u32> {
+        if va == sx32(va) && (va as u32) >> 30 == 2 && self.cop0.mode() == 0 {
+            return Some(va as u32 & 0x1FFF_FFFF);
+        }
+        self.translate(va, if store { Access::Store } else { Access::Load }).ok()
+    }
+
+    /// Runs blocks from `pc` within `budget` PClocks (see the module), one after another while
+    /// control stays on the fetch page and no fast path's hint is reached (`N64::idle`,
+    /// `N64::spin`). Returns the PClocks run, already added to the machine's time; 0 when it ran
+    /// nothing (`step` runs the instruction).
+    pub fn run_block<B: Bus>(&mut self, bus: &mut B, budget: u64) -> u64 {
+        let mut f = self.fetch_page;
+        if !(self.cached
+            && self.cop0.status == f.status
+            && self.cop0.asid() == f.asid
+            && self.tlb.generation == f.tlb
+            && !self.cop0.reverse_endian()
+            && budget > MAX_COST)
+        {
+            return 0;
+        }
+        self.cop0.set_ip2(bus.irq());
+        if self.cop0.interrupt_pending() {
+            return 0;
+        }
+        if self.blocks.sets.is_empty() {
+            self.blocks.sets = vec![Block::default(); SETS];
+        }
+        // The cache is out of `self` while blocks run (`execute` never looks at it).
+        let mut sets = std::mem::take(&mut self.blocks.sets);
+        let (mut k, mut spent) = (0u64, 0u64);
+        loop {
+            let pc = self.pc;
+            // Status, the ASID and the TLB are as at entry (no COP0 instruction runs here, and
+            // an exception ends the chain), so the fetch page still holds while pc is on it.
+            // Onto another page: KSEG0/KSEG1 in kernel mode translate here, the fetch page set
+            // as `fetch` would set it.
+            if pc >> 12 != f.vpage && pc == sx32(pc) && (pc as u32) >> 30 == 2 && self.cop0.mode() == 0 {
+                f = FetchPage { vpage: pc >> 12, ppage: pc as u32 & 0x1FFF_F000, status: f.status, asid: f.asid, tlb: f.tlb };
+                self.fetch_page = f;
+            }
+            if self.delay_slot
+                || self.next_pc != pc.wrapping_add(4)
+                || pc & 3 != 0
+                || pc >> 12 != f.vpage
+                || (k > 0 && (pc == self.idle_hint || (pc == self.spin_hint && !self.spin_tried)))
+                || spent + MAX_COST > budget
+            {
+                break;
+            }
+            let paddr = f.ppage | (pc as u32 & 0xFFF);
+            let set = (paddr >> 2) as usize & (SETS - 1);
+            let b = &sets[set];
+            let len = 4 * b.n as usize;
+            let valid = b.paddr == paddr && bus.ram_bytes(paddr, len).is_some_and(|w| same(w, &b.bytes[..len]));
+            if !valid {
+                sets[set] = build(bus, paddr);
+            }
+            let before = k;
+            let go_on = self.run_cached(bus, &sets[set], budget, &mut k, &mut spent);
+            if !go_on || k == before {
+                break;
+            }
+        }
+        self.blocks.sets = sets;
+        if k > 0 {
+            self.cop0.advance_random(k);
+            self.cop0.tick(spent as u32);
+            self.retired += k;
+            self.block_retired += k;
+            bus.tick(spent as u32);
+        }
+        spent
+    }
+
+    /// Runs block `b` from its first word, adding to `k` instructions and `spent` PClocks.
+    /// Returns whether the chain may go on (the block ran to its end or control left its
+    /// straight line) rather than stopping (an exception, a store into the block, a word for
+    /// `step`, the budget).
+    #[inline(always)]
+    fn run_cached<B: Bus>(&mut self, bus: &mut B, b: &Block, budget: u64, k: &mut u64, spent: &mut u64) -> bool {
+        let (pc, paddr) = (self.pc, b.paddr);
+        let n = b.n as usize;
+        let end = paddr + 4 * n as u32;
+        for i in 0..n {
+            if self.pc != pc.wrapping_add(4 * i as u64) {
+                return true;
+            }
+            if *spent + MAX_COST > budget {
+                return false;
+            }
+            let op = b.words[i];
+            let kind = b.kinds[i];
+            let mut last = false;
+            let mut done = false;
+            if kind != PLAIN {
+                if kind == STOP {
+                    return false;
+                }
+                // A load or store: only to plain RDRAM, and only one that will not fault. The
+                // common ones are done here (what `execute`, `load`/`store` and the bus's plain
+                // RDRAM path do, without translating twice); the rest go through `execute`.
+                let size = (kind & 0x0F) as usize;
+                let va = self.r[((op >> 21) & 31) as usize].wrapping_add(sext16(op & 0xFFFF));
+                let va = if kind & WORD_OF != 0 { va & !3 } else { va };
+                if va & (size as u64 - 1) != 0 {
+                    return false;
+                }
+                let store = kind & STORE != 0;
+                let Some(p) = self.translate_data(va, store) else { return false };
+                let rt = ((op >> 16) & 31) as usize;
+                let o = op >> 26;
+                if matches!(o, 0x27 | 0x37 | 0x3F) && !self.ops64() {
+                    return false;
+                }
+                if store {
+                    last = p < end && p + size as u32 > paddr;
+                    if matches!(o, 0x28 | 0x29 | 0x2B | 0x3F) {
+                        let Some(m) = bus.ram_mut(p, size) else { return false };
+                        let v = self.r[rt];
+                        for (i, x) in m.iter_mut().enumerate() {
+                            *x = (v >> ((size - 1 - i) * 8)) as u8;
+                        }
+                        done = true;
+                    } else if bus.ram_bytes(p, size).is_none() {
+                        return false;
+                    }
+                } else {
+                    let Some(m) = bus.ram_bytes(p, size) else { return false };
+                    if matches!(o, 0x20 | 0x21 | 0x23 | 0x24 | 0x25 | 0x27 | 0x37) {
+                        let v = m.iter().fold(0u64, |v, &x| v << 8 | x as u64);
+                        let v = match o {
+                            0x20 => v as u8 as i8 as i64 as u64,
+                            0x21 => v as u16 as i16 as i64 as u64,
+                            0x23 => sx32(v),
+                            _ => v,
+                        };
+                        if rt != 0 {
+                            self.r[rt] = v;
+                        }
+                        done = true;
+                    }
+                }
+            }
+            // What `step` does around `execute`, but the fetch, the interrupt check and the time.
+            self.cur = Cur { pc: self.pc, delay: self.delay_slot };
+            self.delay_slot = false;
+            self.pc = self.next_pc;
+            self.next_pc = self.pc.wrapping_add(4);
+            *k += 1;
+            if done || self.simple(op) {
+                // a plain RDRAM access or a simple instruction: one PClock, no stall
+                *spent += 1;
+            } else {
+                let raised = self.raised;
+                self.execute(bus, op);
+                *spent += 1 + std::mem::take(&mut self.stall) as u64 + bus.take_stall() as u64;
+                if self.raised != raised {
+                    return false;
+                }
+            }
+            if last {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Cpu {
+    /// The commonest integer instructions, exactly as `execute` runs them (none of them can raise
+    /// an exception or stall): true when `op` was one. The PC fields are already advanced.
+    #[inline(always)]
+    fn simple(&mut self, op: u32) -> bool {
+        let rs = ((op >> 21) & 31) as usize;
+        let rt = ((op >> 16) & 31) as usize;
+        let imm = op & 0xFFFF;
+        let simm = sext16(imm);
+        let s = self.r[rs];
+        let t = self.r[rt];
+        match op >> 26 {
+            0x00 => {
+                let rd = ((op >> 11) & 31) as usize;
+                let sa = (op >> 6) & 31;
+                match op & 0x3F {
+                    0x00 => self.set32(rd, (t as u32) << sa),
+                    0x02 => self.set32(rd, (t as u32) >> sa),
+                    0x03 => self.set32(rd, ((t as i64) >> sa) as u32),
+                    0x04 => self.set32(rd, (t as u32) << (s & 31)),
+                    0x06 => self.set32(rd, (t as u32) >> (s & 31)),
+                    0x07 => self.set32(rd, ((t as i64) >> (s & 31)) as u32),
+                    0x21 => self.set32(rd, (s as u32).wrapping_add(t as u32)),
+                    0x23 => self.set32(rd, (s as u32).wrapping_sub(t as u32)),
+                    0x24 => self.set(rd, s & t),
+                    0x25 => self.set(rd, s | t),
+                    0x26 => self.set(rd, s ^ t),
+                    0x27 => self.set(rd, !(s | t)),
+                    0x2A => self.set(rd, ((s as i64) < (t as i64)) as u64),
+                    0x2B => self.set(rd, (s < t) as u64),
+                    _ => return false,
+                }
+            }
+            0x04 | 0x05 | 0x14 | 0x15 => {
+                let btarget = self.pc.wrapping_add(simm << 2);
+                match op >> 26 {
+                    0x04 => {
+                        if rs == rt && imm == 0xFFFF {
+                            self.idle_hint = self.cur.pc;
+                        }
+                        self.branch(s == t, btarget)
+                    }
+                    0x05 => self.branch(s != t, btarget),
+                    0x14 => self.branch_likely(s == t, btarget),
+                    _ => self.branch_likely(s != t, btarget),
+                }
+            }
+            0x06 => self.branch((s as i64) <= 0, self.pc.wrapping_add(simm << 2)),
+            0x07 => self.branch((s as i64) > 0, self.pc.wrapping_add(simm << 2)),
+            0x09 => self.set32(rt, (s as u32).wrapping_add(simm as u32)),
+            0x0A => self.set(rt, ((s as i64) < (simm as i64)) as u64),
+            0x0B => self.set(rt, (s < simm) as u64),
+            0x0C => self.set(rt, s & imm as u64),
+            0x0D => self.set(rt, s | imm as u64),
+            0x0E => self.set(rt, s ^ imm as u64),
+            0x0F => self.set32(rt, imm << 16),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// `a == b` for a block's bytes, a word at a time (inlined; a block is a few words).
+#[inline(always)]
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.chunks_exact(4).zip(b.chunks_exact(4)).all(|(x, y)| x == y)
+}
+
+/// Reads the block at `paddr`: words up to a branch's delay slot, the page's end or `BLOCK_MAX`,
+/// stopping at a STOP word unless it is the first (then the block is that word alone, so it is
+/// cached and validated like any other but runs nothing).
+fn build<B: Bus>(bus: &B, paddr: u32) -> Block {
+    let mut b = Block { paddr, ..Block::default() };
+    let room = ((0x1000 - (paddr & 0xFFF)) / 4) as usize;
+    let mut i = 0;
+    while i < BLOCK_MAX.min(room) {
+        let Some(w) = bus.ram_bytes(paddr + 4 * i as u32, 4) else { break };
+        let op = u32::from_be_bytes(w.try_into().unwrap());
+        let k = kind(op);
+        if k == STOP && i > 0 {
+            break;
+        }
+        b.words[i] = op;
+        b.bytes[4 * i..4 * i + 4].copy_from_slice(&op.to_be_bytes());
+        b.kinds[i] = k;
+        i += 1;
+        if k == STOP {
+            break;
+        }
+        if is_branch(op) {
+            // and its delay slot, when it is on this page
+            if i < BLOCK_MAX.min(room)
+                && let Some(w) = bus.ram_bytes(paddr + 4 * i as u32, 4)
+            {
+                let op = u32::from_be_bytes(w.try_into().unwrap());
+                b.words[i] = op;
+                b.bytes[4 * i..4 * i + 4].copy_from_slice(&op.to_be_bytes());
+                b.kinds[i] = kind(op);
+                i += 1;
+            }
+            break;
+        }
+    }
+    b.n = i as u8;
+    b
+}

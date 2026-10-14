@@ -213,11 +213,15 @@ impl N64 {
     pub fn run_frame(&mut self) {
         let limit = self.sys.cycles + 2 * system::CYCLES_PER_FRAME_PAL;
         self.sys.frame_done = false;
+        self.cpu.spin_rejects = [u64::MAX; 8];
         while !self.sys.frame_done && self.sys.cycles < limit {
             if self.cpu.pc == self.cpu.idle_hint && !self.reference && self.idle(limit) {
                 continue;
             }
             if self.cpu.pc == self.cpu.spin_hint && !self.cpu.spin_tried && !self.reference && self.spin(limit) {
+                continue;
+            }
+            if !self.reference && self.sys.sp.status & SP_HALTED != 0 && self.block(limit) {
                 continue;
             }
             self.step();
@@ -296,14 +300,14 @@ impl N64 {
         loop {
             let pc = self.cpu.pc;
             if !self.cpu.spin_op_ok(&self.sys, pc) {
-                self.cpu.spin_tried = true;
+                self.cpu.reject_spin();
                 return k > 0;
             }
             let before = self.sys.cycles;
             self.cpu.step(&mut self.sys); // the RSP is halted: `step`'s RSP call would do nothing
             k += 1;
             if self.sys.cycles != before + 1 {
-                self.cpu.spin_tried = true;
+                self.cpu.reject_spin();
                 return true;
             }
             let pc = self.cpu.pc;
@@ -316,7 +320,7 @@ impl N64 {
             }
         }
         if self.cpu.r != r || self.cpu.hi != hi || self.cpu.lo != lo {
-            self.cpu.spin_tried = true;
+            self.cpu.reject_spin();
             return true;
         }
         let now = self.sys.cycles;
@@ -330,6 +334,20 @@ impl N64 {
             self.sys.cycles += n;
         }
         true
+    }
+
+    /// The block executor (M8, `cpu::block`): with the RSP halted, a straight line of CPU
+    /// instructions runs in one call, within the PClocks before the next timed event, Count
+    /// reaching Compare and the frame's limit (`next_event` is the soonest of the VI line, the
+    /// PI, SI and SP DMA completions and the AI buffer's end, which with the RSP halted is
+    /// everything outside the CPU that can write RDRAM or change the interrupt line). Returns
+    /// false when it ran nothing.
+    fn block(&mut self, limit: u64) -> bool {
+        let now = self.sys.cycles;
+        let budget = (self.sys.next_event().saturating_sub(now + 1))
+            .min(limit.saturating_sub(now))
+            .min(self.cpu.cop0.pclocks_before_compare());
+        self.cpu.run_block(&mut self.sys, budget) > 0
     }
 
     /// One CPU instruction, then the RSP for the time it took.
@@ -531,6 +549,53 @@ mod spin_tests {
         let (skipped, laps) = lockstep(&body, 12);
         assert!(laps >= 3, "the spin ends at every third interrupt: {laps} laps");
         assert!(skipped > 1_000_000, "the spin was skipped: {skipped}");
+    }
+
+    /// The block executor (`cpu::block`) against code that rewrites itself: every lap stores a
+    /// new `addiu s0, s0, lap` into the block running (ahead of the PC) and into a later block,
+    /// so a stale cached word would show in s0. Exact, field by field, and blocks did run.
+    #[test]
+    fn blocks_follow_code_that_rewrites_itself() {
+        const T0: u32 = 8;
+        const T2: u32 = 10;
+        const S1: u32 = 17;
+        let body = [
+            lui(T0, 0x8010),             // 4
+            lui(T2, 0x2610),             // 5: addiu s0, s0, 0
+            r(T2, S1, T2, 0x25),         // 6: or t2, t2, s1 (the immediate: the lap)
+            addiu(S1, S1, 1),            // 7
+            sw(T2, 40, T0),              // 8: into word 10, this block
+            i(0x0C, S1, S1, 0x7FFF),     // 9: andi s1, s1, 7FFFh (keeps the immediate an immediate)
+            addiu(S0, S0, 1),            // 10: rewritten
+            sw(T2, 64, T0),              // 11: into word 16, a later block
+            i(0x04, ZERO, ZERO, 2),      // 12: beq zero, zero, 15
+            NOP,                         // 13
+            NOP,                         // 14
+            NOP,                         // 15
+            addiu(S0, S0, 1),            // 16: rewritten
+            j(at(4)),                    // 17
+            NOP,                         // 18
+        ];
+        let (mut fast, mut reference) = (machine(&body, false), machine(&body, true));
+        // no interrupts: only the code runs; s0 and s1 from 0
+        for m in [&mut fast, &mut reference] {
+            m.cpu.cop0.status = 0;
+            m.cpu.r[S0 as usize] = 0;
+            m.cpu.r[S1 as usize] = 0;
+        }
+        for f in 0..3 {
+            fast.run_frame();
+            reference.run_frame();
+            assert_eq!(
+                (fast.cpu.r, fast.cpu.pc, fast.cpu.retired, fast.cpu.cop0.count, fast.cpu.cop0.random, fast.sys.cycles),
+                (reference.cpu.r, reference.cpu.pc, reference.cpu.retired, reference.cpu.cop0.count, reference.cpu.cop0.random, reference.sys.cycles),
+                "field {f}"
+            );
+        }
+        // every lap ran its own rewritten words: s0 is not what the original +1s give
+        let laps = (fast.cpu.retired / 15) as u32;
+        assert!(laps > 10_000 && fast.cpu.r[S0 as usize] as u32 != 2 * laps, "s0 {:x}", fast.cpu.r[S0 as usize]);
+        assert!(fast.cpu.block_retired > fast.cpu.retired / 2, "blocks ran {} of {}", fast.cpu.block_retired, fast.cpu.retired);
     }
 
     /// A count down is not a fixed point, and a loop that stores is never looked at, even

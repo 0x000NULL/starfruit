@@ -75,15 +75,16 @@ fn main() {
             best = best.min(t.elapsed().as_secs_f64());
             stepped = (n64.cpu.retired - r0) - (n64.cpu.idle_retired - i0);
         }
+        println!("blocks: {} of the instructions retired", n64.cpu.block_retired);
         println!("fields {from}-{to}: {stepped} stepped in {:.1} ms best of {reps}: {:.1} stepped MIPS, {:.2} ms per field", best * 1e3, stepped as f64 / best / 1e6, best * 1e3 / (to - from) as f64);
         return;
     }
     if std::env::var_os("REAL").is_some() {
         // The real loop (`run_frame`, idle fast path included): per-field stepped and idle counts.
         for f in from..to {
-            let (r0, i0) = (n64.cpu.retired, n64.cpu.idle_retired);
+            let (r0, i0, b0) = (n64.cpu.retired, n64.cpu.idle_retired, n64.cpu.block_retired);
             n64.run_frame();
-            println!("field {f}: stepped {} idle {} pc {:08x} sp_status {:08x}", n64.cpu.retired - r0 - (n64.cpu.idle_retired - i0), n64.cpu.idle_retired - i0, n64.cpu.pc as u32, n64.sys.sp.status);
+            println!("field {f}: block {} stepped {} idle {} pc {:08x} sp_status {:08x}", n64.cpu.block_retired - b0, n64.cpu.retired - r0 - (n64.cpu.idle_retired - i0), n64.cpu.idle_retired - i0, n64.cpu.pc as u32, n64.sys.sp.status);
         }
         return;
     }

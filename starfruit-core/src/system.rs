@@ -1372,6 +1372,17 @@ impl Bus for System {
         }
         Some(&self.rdram.mem[a..a + n])
     }
+
+    #[inline]
+    fn ram_mut(&mut self, paddr: u32, n: usize) -> Option<&mut [u8]> {
+        let a = paddr as usize;
+        // `rdram_write`'s plain case: not in MI repeat mode, the guard, then the bytes.
+        if !self.rdram.plain || a + n > self.rdram.mem.len() || self.mi.mode & 0x80 != 0 {
+            return None;
+        }
+        self.rdp.guard(&mut self.rdram.mem, paddr, paddr + n as u32);
+        Some(&mut self.rdram.mem[a..a + n])
+    }
 }
 
 impl Drop for System {
