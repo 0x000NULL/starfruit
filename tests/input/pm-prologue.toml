@@ -1,0 +1,36 @@
+# Paper Mario (USA): from power-on through the intro (START skips it) to the title, a new file
+# (a letter, END, Yes; the FlashRAM is written), and the prologue: Mario's house, Peach's letter,
+# Toad Town and the party at the castle (A advances the dialogue).
+[[step]]
+at = 900
+buttons = ["START"]
+frames = 3
+every = 300
+until = 1600
+
+# the name entry: a letter, then START to END and A
+[[step]]
+at = 1700
+buttons = ["A"]
+frames = 3
+
+[[step]]
+at = 1760
+buttons = ["START"]
+frames = 3
+
+[[step]]
+at = 1820
+buttons = ["A"]
+frames = 3
+every = 90
+until = 2300
+
+# the prologue at Mario's house: dialogue
+[[step]]
+at = 2700
+buttons = ["A"]
+frames = 3
+every = 45
+until = 6400
+

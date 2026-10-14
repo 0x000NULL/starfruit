@@ -210,12 +210,21 @@ hands over to the game; nothing renders before the RSP and RDP (M2).
 
 | Title | CIC (IPL3 CRC) | Save | Status |
 |---|---|---|---|
-| Super Mario 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K (M3) | title screen, pinned @600 fields (M2; re-pinned M3) |
-| The Legend of Zelda: Ocarina of Time (USA) (Rev 2) | 6105 (98BC2C86h) | SRAM | title screen, pinned @1200 fields (M2: the 6105 challenge) |
-| Mario Kart 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K, Controller Pak | boots |
-| GoldenEye 007 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | boots |
-| Star Fox 64 (USA) (Rev 1) | 6101 (6170A4A1h) | EEPROM 4K, Rumble Pak | boots |
-| Paper Mario (USA) | 6103 (0B050EE0h) | FlashRAM | boots |
+| Super Mario 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K (M3) | plays: file A, the intro, Mario on the castle grounds (M5 checkpoints; the M3 play run) |
+| The Legend of Zelda: Ocarina of Time (USA) (Rev 2) | 6105 (98BC2C86h) | SRAM | **title only: freezes from field ~1353** (PROGRESS, open threads; due by the M6 exit) |
+| Mario Kart 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K, Controller Pak | plays: a four-player race in split screen, a Controller Pak in each controller |
+| GoldenEye 007 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | plays: the Dam on Agent, walking and strafing; **known gap: no gun or HUD drawn (M7)** |
+| Star Fox 64 (USA) (Rev 1) | 6101 (6170A4A1h) | EEPROM 4K, Rumble Pak | plays: Corneria, firing and bombs; runs the Rumble Pak |
+| Paper Mario (USA) | 6103 (0B050EE0h) | FlashRAM | plays the prologue: a new file (FlashRAM written), to the castle party |
+
+**M5 checkpoints** (`starfruit-test/tests/compat.rs`, `tests/compat.toml`, the scripts in
+`tests/input/`; reviewed from a contact sheet, 2026-10-13, 44 frames). Each
+title starts from power-on with a blank save. `saves` asks that the chip was written (SM64,
+Paper Mario); `rumbles` that the Rumble Pak motor ran (Star Fox 64). Every hash is the same under
+the reference interpreter. GoldenEye's `bond`, `walk` and `strafe` are regression pins of a known
+gap, not correct frames: no gun or HUD is drawn in-game (M7). They move, with a sheet, when the
+HUD is fixed. GoldenEye's menus move a crosshair with the stick (the D-pad does not), and the
+crosshair stays where the last screen left it.
 
 The M2 title pins (`tests/golden.toml` `[titles]`, gate `starfruit-test/tests/titles.rs`, run
 when `STARFRUIT_ROMS` is set) were reviewed from a contact sheet on 2026-10-13. Known

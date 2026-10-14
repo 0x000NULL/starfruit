@@ -1,0 +1,88 @@
+# M5's exit gate (starfruit-test/tests/compat.rs): each exit title from power-on with a blank save,
+# its input script (tests/input/), and the frame at each checkpoint "<name>@<field>" pinned as an
+# xxh3 hash after review of a contact sheet. The pictures are never committed.
+
+[[title]]
+name = "sm64"
+rom = "Super Mario 64 (USA).z64"
+script = "sm64-play.toml"
+saves = true
+[title.pins]
+"title@600" = "68f74224bde93178"
+"files@760" = "57969a3b0e30f5f7"
+"letter@1500" = "d4da8cdee27dc817"
+"lakitu@2400" = "f889a6570ce4c508"
+"grounds@3600" = "c835ac757beae0f1"
+"run@3700" = "d9053cd9fbd5c8c9"
+"jump@3780" = "79a95f614c956f40"
+
+[[title]]
+name = "oot"
+rom = "Legend of Zelda, The - Ocarina of Time (USA) (Rev 2).z64"
+script = "none.toml"
+[title.pins]
+"logo@150" = "95b3e8fc43b4c943"
+"title@1200" = "c1f0d03b3d90c673"
+
+[[title]]
+name = "mk64"
+rom = "Mario Kart 64 (USA).z64"
+script = "mk64-4p.toml"
+[title.pins]
+"title@840" = "a83ca90cb9b5c78b"
+"select@1200" = "45f524e789c3d672"
+"players@1380" = "35fa44dec397fe9a"
+"grid@1620" = "e509cd31b11794e1"
+"race@2160" = "6a8870698e1699bc"
+"items@2460" = "340863ff266315f6"
+"turn@2700" = "3e346d28256fa339"
+
+[[title]]
+name = "ge"
+rom = "GoldenEye 007 (USA).z64"
+script = "ge-dam.toml"
+[title.pins]
+# bond, walk and strafe are regression pins of a known gap, not correct frames: no gun or HUD
+# is drawn in-game (M7). They move, with a sheet, when the HUD is fixed.
+"title@1920" = "87a20e8a3e67ea3b"
+"files@2160" = "83c29dd2f9568e75"
+"missions@2400" = "4731e46181ce36cc"
+"difficulty@2560" = "2cd55870b922016a"
+"objectives@2640" = "b4fc071517bfc8bd"
+"dam@3240" = "85987aae15ffec87"
+"bond@3600" = "95e00c7256f825ba"
+"walk@3690" = "b0f1c79b67ebc0a7"
+"strafe@3780" = "b54d6d2b4be3550c"
+
+[[title]]
+name = "sf64"
+rom = "Star Fox 64 (USA) (Rev 1).z64"
+script = "sf64-corneria.toml"
+rumbles = true
+[title.pins]
+"title@1620" = "00303972031933ca"
+"menu@1740" = "8c316266820785e5"
+"map@2400" = "8db4bb7affc7cb35"
+"briefing@3600" = "66b9f411b815961e"
+"mission@4140" = "7b916d33aeebef72"
+"wings@5040" = "f6999be6997cc3df"
+"team@6480" = "89a0a1ce9cafa0ea"
+"play@7800" = "e91d552b45b56b69"
+"bomb@8040" = "842dd7743286ceee"
+"radio@8460" = "564e8ad4b0d518b6"
+
+[[title]]
+name = "pm"
+rom = "Paper Mario (USA).z64"
+script = "pm-prologue.toml"
+saves = true
+[title.pins]
+"title@1140" = "be8e4e5182258695"
+"files@1320" = "6dfce4d0b5138b35"
+"name@1620" = "fd62f764d9194427"
+"created@1920" = "8ad86e665da616ed"
+"house@2400" = "b1574f165ec9671d"
+"mail@2760" = "4907f0ea7ec15fc0"
+"letter@4440" = "cef0d7767963ea9a"
+"toadtown@5580" = "b858d21fd096edfa"
+"castle@6720" = "75d6ab98b32fb310"

@@ -1,0 +1,79 @@
+# Mario Kart 64 (USA): four controllers with a Controller Pak each; from power-on to the title,
+# 4P GAME, A on all four through the menus to a four-player race (split screen); then everyone
+# accelerates and player 1 steers.
+players = 4
+pak = "controller"
+
+[[step]]
+at = 950
+buttons = ["START"]
+frames = 3
+
+# 4P GAME
+[[step]]
+at = 1150
+buttons = ["RIGHT"]
+frames = 3
+every = 30
+until = 1240
+
+# then A on every controller through the menus
+[[step]]
+at = 1280
+buttons = ["A"]
+frames = 3
+every = 60
+until = 2000
+
+[[step]]
+at = 1280
+port = 2
+buttons = ["A"]
+frames = 3
+every = 60
+until = 2000
+
+[[step]]
+at = 1280
+port = 3
+buttons = ["A"]
+frames = 3
+every = 60
+until = 2000
+
+[[step]]
+at = 1280
+port = 4
+buttons = ["A"]
+frames = 3
+every = 60
+until = 2000
+
+# the race: everyone accelerates; player 1 steers
+[[step]]
+at = 2000
+buttons = ["A"]
+frames = 700
+
+[[step]]
+at = 2000
+port = 2
+buttons = ["A"]
+frames = 700
+
+[[step]]
+at = 2000
+port = 3
+buttons = ["A"]
+frames = 700
+
+[[step]]
+at = 2000
+port = 4
+buttons = ["A"]
+frames = 700
+
+[[step]]
+at = 2300
+stick = [40, 0]
+frames = 60

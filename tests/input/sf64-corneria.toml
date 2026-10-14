@@ -1,0 +1,69 @@
+# Star Fox 64 (USA) (Rev 1): a Rumble Pak in controller 1; from power-on (START through the logo,
+# the title and Main Game) past the story (START), the Lylat map (A, START), Corneria's briefing,
+# the launch and the team's radio, and play: banking, firing (A) and bombs (B). The game runs the
+# Rumble Pak on the way.
+pak = "rumble"
+
+[[step]]
+at = 1500
+buttons = ["START"]
+frames = 3
+every = 150
+until = 1900
+
+[[step]]
+at = 2000
+buttons = ["START"]
+frames = 3
+every = 120
+until = 3000
+
+[[step]]
+at = 3100
+buttons = ["A"]
+frames = 3
+every = 120
+until = 3700
+
+[[step]]
+at = 3160
+buttons = ["START"]
+frames = 3
+every = 120
+until = 3700
+
+# Corneria: bank right and climb, firing
+[[step]]
+at = 5500
+stick = [60, 0]
+frames = 60
+
+[[step]]
+at = 5560
+stick = [0, -50]
+frames = 60
+
+[[step]]
+at = 5500
+buttons = ["A"]
+frames = 4
+every = 12
+until = 8700
+
+# play: weave, and bombs (B)
+[[step]]
+at = 7520
+stick = [-60, 20]
+frames = 50
+
+[[step]]
+at = 7620
+stick = [60, -20]
+frames = 50
+
+[[step]]
+at = 7700
+buttons = ["B"]
+frames = 4
+every = 240
+until = 8700

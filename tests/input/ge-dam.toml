@@ -1,0 +1,47 @@
+# GoldenEye 007 (USA): from power-on to the title, mission file 1, Dam on Agent, and Bond on the
+# dam: the stick walks, the C buttons strafe. GoldenEye's menus move a crosshair with the stick.
+[[step]]
+at = 1960
+buttons = ["START"]
+frames = 3
+
+# file 1, then Dam
+[[step]]
+at = 2200
+buttons = ["A"]
+frames = 3
+every = 120
+until = 2500
+
+# difficulty: the crosshair stays where Dam was (on 00 Agent); the stick moves it up to Agent
+[[step]]
+at = 2480
+stick = [0, 60]
+frames = 16
+
+[[step]]
+at = 2560
+buttons = ["A"]
+frames = 3
+
+# the objectives: start the mission
+[[step]]
+at = 2700
+buttons = ["START"]
+frames = 3
+
+# on the dam: walk ahead, then strafe left and right on the C buttons (a guard opens fire)
+[[step]]
+at = 3600
+stick = [0, 80]
+frames = 90
+
+[[step]]
+at = 3700
+buttons = ["C_LEFT"]
+frames = 40
+
+[[step]]
+at = 3750
+buttons = ["C_RIGHT"]
+frames = 40

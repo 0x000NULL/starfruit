@@ -16,7 +16,9 @@
 //! ```
 //!
 //! Steps covering the same field add their buttons; the stick is the last such step's that sets
-//! one.
+//! one. A step drives controller `port` (1-4, default 1). At the top of the script, `players`
+//! (default 1) plugs controllers 1..=players in and `pak` ("none", "controller" or "rumble",
+//! default none) puts that pak in each; both apply when a run starts at field 0.
 
 use anyhow::{Result, anyhow};
 use starfruit_core::N64;
@@ -50,6 +52,11 @@ pub fn button_bit(name: &str) -> Option<u16> {
 
 #[derive(serde::Deserialize, Default, Clone, Debug)]
 pub struct InputScript {
+    /// Controllers plugged in (1-4; 0 or unset: 1).
+    #[serde(default)]
+    pub players: u8,
+    /// The pak in each controller.
+    pub pak: Option<String>,
     #[serde(default)]
     pub step: Vec<Step>,
 }
@@ -67,6 +74,13 @@ pub struct Step {
     pub every: Option<u32>,
     /// ... up to this field (exclusive; required with `every`).
     pub until: Option<u32>,
+    /// The controller it drives, 1-4.
+    #[serde(default = "one_u8")]
+    pub port: u8,
+}
+
+fn one_u8() -> u8 {
+    1
 }
 
 impl Step {
@@ -89,10 +103,15 @@ impl InputScript {
         Ok(toml::from_str(&text)?)
     }
 
-    /// The buttons and the stick held during `field`.
+    /// The buttons and the stick held during `field` on controller 1.
     pub fn input(&self, field: u32) -> Result<(u16, (i8, i8))> {
+        self.input_port(field, 1)
+    }
+
+    /// The buttons and the stick held during `field` on controller `port` (1-4).
+    pub fn input_port(&self, field: u32, port: u8) -> Result<(u16, (i8, i8))> {
         let (mut held, mut stick) = (0, (0, 0));
-        for s in self.step.iter().filter(|s| s.covers(field)) {
+        for s in self.step.iter().filter(|s| s.port == port && s.covers(field)) {
             for b in &s.buttons {
                 held |= button_bit(b).ok_or_else(|| anyhow!("unknown button {b}"))?;
             }
@@ -103,6 +122,34 @@ impl InputScript {
         Ok((held, stick))
     }
 
+    /// Controllers plugged in.
+    pub fn players(&self) -> usize {
+        (self.players as usize).clamp(1, 4)
+    }
+
+    /// The pak each controller holds.
+    pub fn pak(&self) -> Result<starfruit_core::pak::Pak> {
+        use starfruit_core::pak::Pak;
+        Ok(match self.pak.as_deref().unwrap_or("none") {
+            "none" => Pak::None,
+            "controller" => Pak::Controller,
+            "rumble" => Pak::Rumble,
+            p => return Err(anyhow!("unknown pak {p}")),
+        })
+    }
+
+    /// Plugs the script's controllers and paks into a machine at power-on.
+    pub fn setup(&self, n64: &mut N64) -> Result<()> {
+        let pak = self.pak()?;
+        for port in 0..4 {
+            n64.connect(port, port < self.players());
+            if port < self.players() && pak != starfruit_core::pak::Pak::None {
+                n64.insert_pak(port, pak);
+            }
+        }
+        Ok(())
+    }
+
     /// The last field any step covers (0 for an empty script).
     pub fn end(&self) -> u32 {
         self.step.iter().map(|s| s.until.unwrap_or(s.at + s.frames)).max().unwrap_or(0)
@@ -111,10 +158,16 @@ impl InputScript {
 
 /// Runs fields `start..end` with an input script, calling `each(field_number, n64)` after each one
 /// (field numbers start at 1; a machine that has already run `start` fields keeps counting).
+/// A run from field 0 first plugs in the script's controllers and paks (`InputScript::setup`).
 pub fn run_with_input(n64: &mut N64, script: &InputScript, start: u32, end: u32, mut each: impl FnMut(u32, &mut N64)) -> Result<()> {
+    if start == 0 {
+        script.setup(n64)?;
+    }
     for f in start..end {
-        let (buttons, stick) = script.input(f)?;
-        n64.set_pad(buttons, stick);
+        for port in 0..script.players() {
+            let (buttons, stick) = script.input_port(f, port as u8 + 1)?;
+            n64.set_port(port, buttons, stick);
+        }
         n64.run_frame();
         each(f + 1, n64);
     }
@@ -142,6 +195,19 @@ mod tests {
         assert_eq!(s.end(), 21);
         let bad: InputScript = toml::from_str("[[step]]\nat = 0\nbuttons = [\"X\"]\n").unwrap();
         assert!(bad.input(0).is_err());
+        assert_eq!((s.players(), s.pak().unwrap()), (1, starfruit_core::pak::Pak::None));
+    }
+
+    #[test]
+    fn steps_drive_their_port() {
+        let s: InputScript = toml::from_str(
+            "players = 4\npak = \"rumble\"\n             [[step]]\nat = 0\nbuttons = [\"A\"]\n             [[step]]\nat = 0\nport = 3\nbuttons = [\"B\"]\nstick = [10, 20]\n",
+        )
+        .unwrap();
+        assert_eq!(s.input(0).unwrap(), (1 << 15, (0, 0)));
+        assert_eq!(s.input_port(0, 3).unwrap(), (1 << 14, (10, 20)));
+        assert_eq!(s.input_port(0, 2).unwrap(), (0, (0, 0)));
+        assert_eq!((s.players(), s.pak().unwrap()), (4, starfruit_core::pak::Pak::Rumble));
     }
 
     #[test]
