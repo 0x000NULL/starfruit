@@ -393,17 +393,18 @@ hands over to the game; nothing renders before the RSP and RDP (M2).
 | Paper Mario (USA) | `nmqe-65eee53a` | 6103 (0B050EE0h) | FlashRAM | plays the prologue: a new file (FlashRAM written), to the castle party |
 
 **Speed on the desktop** (the development PC, `starfruit --bench N --input tests/input/<script>.toml`, dist,
-one CCD, 3c636ef, 2026-10-14): each title over its whole scripted run, the frame-queue gate's
-numbers (Q = 2 misses, the smallest slack).
+one CCD, 29d21f5 (the RSP's slices), 2026-10-14, best of two runs of `scripts/bench-m8.sh`): each
+title over its whole scripted run, the frame-queue gate's numbers (Q = 2 misses, the smallest
+slack).
 
 | Title | Run | fps | p99 | Q2 misses / slack | What is heavy |
 |---|---|---|---|---|---|
-| Super Mario 64 | `sm64-play`, 3780 fields | 147.8 | 17.1 ms | 0 / +10.0 ms | |
-| Ocarina of Time | `oot-start`, 16200 | 156.8 | 17.6 ms | 1 / -1.2 ms | one field |
-| Mario Kart 64 | `mk64-4p`, 2700 | 206.5 | 11.9 ms | 0 / +13.9 ms | |
-| GoldenEye 007 | `ge-dam`, 4380 | 65.6 | 55.6 ms | 1427 | the RSP: ~913k RSP instructions a field in play (near the real RSP's 1.04M), CPU 759k |
-| Star Fox 64 | `sf64-corneria`, 8460 | 130.6 | 16.9 ms | 0 / +1.2 ms | |
-| Paper Mario | `pm-prologue`, 6720 | 173.1 | 16.0 ms | 1 / -0.2 ms | field 695, a scene load: ~1.08M CPU and 958k RSP instructions. Its idle thread is `j self` + NOP, which the idle fast path takes since (PM): 63.4 fps and 4504 misses before |
+| Super Mario 64 | `sm64-play`, 3780 fields | 152.3 | 17.5 ms | 0 / +9.9 ms | |
+| Ocarina of Time | `oot-start`, 16200 | 168.3 | 17.8 ms | 0 / +10.9 ms | |
+| Mario Kart 64 | `mk64-4p`, 2700 | 235.7 | 15.0 ms | 0 / +11.4 ms | |
+| GoldenEye 007 | `ge-dam`, 4380 | 75.1 | 41.6 ms | 1430 | the RSP (open; 65.6 fps and p99 55.6 ms before the slices): ~913k RSP instructions a field in play (near the real RSP's 1.04M), CPU 759k |
+| Star Fox 64 | `sf64-corneria`, 8460 | 136.5 | 17.8 ms | 0 / +4.5 ms | |
+| Paper Mario | `pm-prologue`, 6720 | 185.5 | 15.6 ms | 0 / +10.8 ms | field 695, a scene load (~1.08M CPU and 958k RSP instructions), 1 miss before the slices. Its idle thread is `j self` + NOP, which the idle fast path takes since (PM): 63.4 fps and 4504 misses before |
 
 **M5 checkpoints** (`starfruit-test/tests/compat.rs`, `tests/compat.toml`, the scripts in
 `tests/input/`; reviewed from a contact sheet, 2026-10-13, 44 frames). Each
