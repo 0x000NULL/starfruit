@@ -330,8 +330,12 @@ crosshair stays where the last screen left it.
 
 The M2 title pins (`tests/golden.toml` `[titles]`, gate `starfruit-test/tests/titles.rs`, run
 when `STARFRUIT_ROMS` is set) were reviewed from a contact sheet on 2026-10-13. Known
-differences, both M7: specks on Mario's cheeks on SM64's title (edge coverage and the VI's AA
-filter), and a yellow dash on Ocarina of Time's title.
+differences: specks on Mario's cheeks on SM64's title (edge coverage and the VI's AA filter,
+which no clean source describes, so it is a documented gap), and a yellow dash in the top-left
+corner of Ocarina of Time's title cutscene. The dash is gone (closed 2026-10-14). It was 8
+pure-yellow pixels (FFFF00) at x 22-29, y 15, on every frame from 1400 to 2400 whatever the
+camera did, so an overlay rather than scene geometry. It vanished with the 6105 boot's RSP state
+(7090339, the OoT freeze fix): no field from 1200 to 3000 shows it since.
 
 Re-pinned 2026-10-13 (M3, reviewed from a contact sheet): SM64@600 moved from 10fbe54ba83e3944
 to 68f74224bde93178 when its 4 Kbit EEPROM started answering on joybus channel 4 (`savedb.rs`).
