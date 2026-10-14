@@ -45,6 +45,8 @@ struct Prim {
     dxm: i64,
     dxl: i64,
     tile: usize,
+    /// The maximum LOD level (triangles' `level` field; 0 for rectangles).
+    levels: u32,
     attr: [Attr; N_ATTR],
     shade: bool,
     tex: bool,
@@ -117,8 +119,30 @@ struct Pixel {
     /// The next pixel's S and T (x + 1), for TEX1's hazard reads (n64brew RH#001/RH#002).
     sn: i32,
     tn: i32,
+    /// The tile TEX0 reads (the base tile plus the LOD level) and LOD_FRACTION.
+    tile: usize,
+    lod_frac: i32,
     z: u32,
     dz: u32,
+}
+
+/// Texture LOD from L (the texel step per pixel in 1/32 texels): (TEX0's tile, LOD_FRACTION).
+/// n64brew (Set Primitive Color): L = 32 * 2^N selects tile base + N, bounded by the triangle's
+/// maximum level; below `min_level` the base tile is used. LOD_FRACTION is L / 2^N - 1 in
+/// 0-255: libdragon's test_rdpq_sprite_lod sees level 1 with LOD_FRACTION 255/256 just under
+/// two texels per pixel. Magnification (L < 32) takes the base tile with LOD_FRACTION 0; detail
+/// and sharpen are not modelled (docs/COMPAT.md).
+fn lod(l: u32, levels: u32, min_level: u32, base: usize) -> (usize, i32) {
+    if l < 32 || l < min_level {
+        return (base, 0);
+    }
+    let n = (31 - l.leading_zeros()) - 5;
+    // At the last level there is no next tile to blend toward.
+    if n >= levels {
+        return ((base + levels as usize) & 7, 0);
+    }
+    let frac = ((l << 8) >> (n + 5)) as i32 - 256;
+    ((base + n as usize) & 7, frac.clamp(0, 255))
 }
 
 impl Rdp {
@@ -129,6 +153,7 @@ impl Rdp {
         let mut p = Prim {
             lmajor: w0 >> 55 & 1 != 0,
             tile: ((w0 >> 48) & 7) as usize,
+            levels: ((w0 >> 51) & 7) as u32,
             yl: sext(w0 >> 32, 14) as i32,
             ym: sext(w0 >> 16, 14) as i32,
             yh: sext(w0, 14) as i32,
@@ -438,7 +463,7 @@ impl Rdp {
             let xmaj = (p.xh * 4 + p.dxh * (y as i64 * 4 - y0)) >> 2;
             let dx = ((x as i64) << 16) - xmaj;
             let at = |a: &Attr| a.v + a.de * rows + ((a.dx * dx) >> 16);
-            let st = |dx: i64| {
+            let st_at = |rows: i64, dx: i64| {
                 let at = |a: &Attr| a.v + a.de * rows + ((a.dx * dx) >> 16);
                 let (s, t) = (at(&p.attr[S]), at(&p.attr[T]));
                 if rdp.modes.persp && !p.flat_tex {
@@ -449,8 +474,19 @@ impl Rdp {
                     ((s >> 16) as i32, (t >> 16) as i32)
                 }
             };
+            let st = |dx: i64| st_at(rows, dx);
             let (s, t) = if p.tex || p.flat_tex { st(dx) } else { (0, 0) };
-            let (sn, tn) = if needs.2 && (p.tex || p.flat_tex) { st(dx + (1 << 16)) } else { (s, t) };
+            let (sn, tn) = if (needs.2 || rdp.modes.lod) && (p.tex || p.flat_tex) { st(dx + (1 << 16)) } else { (s, t) };
+            // Texture LOD (triangles): L, the larger S/T step to the next pixel across or down, in
+            // 1/32 texels; L = 32 * 2^N selects tile base + N (n64brew Set Primitive Color).
+            let (tile, lod_frac) = if rdp.modes.lod && p.tex && !p.flat_tex {
+                let xmaj1 = (p.xh * 4 + p.dxh * ((y as i64 + 1) * 4 - y0)) >> 2;
+                let (sd, td) = st_at(rows + 1, ((x as i64) << 16) - xmaj1);
+                let l = [sn - s, tn - t, sd - s, td - t].iter().map(|d| d.unsigned_abs()).max().unwrap();
+                lod(l, p.levels, rdp.prim_min_level as u32, p.tile)
+            } else {
+                (p.tile, if rdp.modes.lod { 0 } else { 255 })
+            };
             if copy {
                 // COPY steps once per 64-bit group of pixels: S advances by DsDx per group, the
                 // group's pixels take consecutive texels (as copy_rect does).
@@ -476,8 +512,8 @@ impl Rdp {
             } else {
                 ((at(&p.attr[Z]) >> 13).clamp(0, 0x3FFFF) as u32, (p.dz >> 13).min(0xFFFF) as u32)
             };
-            let px = Pixel { x, y, cvg: cvg8, shade, s, t, sn, tn, z, dz };
-            rdp.pixel(mem, &px, p.tile, needs);
+            let px = Pixel { x, y, cvg: cvg8, shade, s, t, sn, tn, tile, lod_frac, z, dz };
+            rdp.pixel(mem, &px, needs);
         });
     }
 
@@ -589,14 +625,15 @@ impl Rdp {
         (need0, need1, uses(1, 2))
     }
 
-    fn pixel(&mut self, mem: &mut [u8], px: &Pixel, tile: usize, (need0, need1, need_next): (bool, bool, bool)) {
+    fn pixel(&mut self, mem: &mut [u8], px: &Pixel, (need0, need1, need_next): (bool, bool, bool)) {
+        let tile = px.tile;
         let m = self.modes;
         let two = m.cycle == CYCLE_2;
         let tex0 = if need0 { self.sample(tile, px.s, px.t) } else { [0; 4] };
         let tex1 = if need1 { self.sample(tile + 1, px.s, px.t) } else { [0; 4] };
         let next = if need_next { self.sample(tile, px.sn, px.tn) } else { [0; 4] };
         // LOD_FRACTION with LOD off: krom's texture rectangles multiply alpha by it and draw opaque.
-        let lod_frac = if m.lod { 0 } else { 255 };
+        let lod_frac = px.lod_frac;
         let c = if two {
             let c0 = self.combine(0, [0; 4], tex0, tex1, px.shade, lod_frac).map(|v| sext9(v & 0x1FF));
             // Second cycle: TEX0 reads the second texture, TEX1 the next pixel's TEX0 (RH#002).
@@ -812,6 +849,25 @@ mod tests {
             assert!(back <= z && z - back < 1 << 7, "{z:x} -> {back:x}");
         }
         assert_eq!(z_decompress(z_compress(0x3FFFF)), 0x3FFFF);
+    }
+
+    /// libdragon's test_rdpq_sprite_lod runs on hardware: about two texels per pixel (24 texels
+    /// over 11.99998 pixels, trilinear) draws mip level 1, with LOD_FRACTION 255/256. Either
+    /// side of L = 64 must give level 1's colour: tile base with a fraction near 255, or tile
+    /// base + 1 with 0. Beyond it, the n64brew rule L = 32 * 2^N selects base + N.
+    #[test]
+    fn lod_matches_libdragons_hardware_point() {
+        let (tile, frac) = lod(63, 3, 0, 0);
+        assert_eq!(tile, 0);
+        assert!(frac >= 248, "{frac}");
+        assert_eq!(lod(64, 3, 0, 0), (1, 0));
+        assert_eq!(lod(96, 3, 0, 0), (1, 128));
+        assert_eq!(lod(128, 3, 0, 2), (4, 0));
+        // Magnification and min_level take the base tile; the last level does not blend on.
+        assert_eq!(lod(20, 3, 0, 5), (5, 0));
+        assert_eq!(lod(40, 3, 48, 1), (1, 0));
+        assert_eq!(lod(1000, 2, 0, 0), (2, 0));
+        assert_eq!(lod(1000, 2, 0, 7), (1, 0));
     }
 
     #[test]

@@ -147,6 +147,35 @@ Every ROM's 60-field frame is pinned in `tests/golden.toml` `[krom_rdp]` (gate:
   (memory coverage + 1) · 4. These points can't separate those alternatives, so this is left
   for a blender ROM that can.
 
+**Texture LOD** (raster.rs `lod`, M7; triangles with tex_lod_en):
+
+*Documented:*
+- n64brew: the triangle's `level` is the maximum LOD level and `tile` the base.
+- n64brew Set Primitive Color: an LOD of L = 32·2^N selects tile base + N, and below `min_level`
+  the base tile is used.
+- libdragon's hardware test test_rdpq_sprite_lod: just under two texels per pixel draws level 1
+  with LOD_FRACTION 255/256. That makes L texels per pixel in 1/32 units and LOD_FRACTION
+  = L / 2^N − 1.
+
+*Assumed (no clean source), each with the evidence that would settle it:*
+- L is the largest of the S and T steps to the next pixel across and to the pixel below.
+  Settled by a hardware capture of a triangle whose S and T steps differ (anisotropic): which
+  level it picks.
+- From the maximum level on, and under magnification (L < 32), LOD_FRACTION is 0. Settled by a
+  capture of LOD_FRACTION through the combiner, (TEX1 − TEX0)·LOD_FRAC + TEX0 with distinct
+  levels, at L past the last level and at L < 32.
+- detail_tex_en and sharpen_tex_en (magnification) are not modelled. Settled by a capture of a
+  magnified triangle with each mode and a known `min_level`.
+- Texture rectangles keep their tile and LOD_FRACTION 0 with LOD on. n64brew gives their base
+  as tile 0 but no level count. Settled by a capture of a minified texture rectangle with LOD on.
+
+The unit test `rdp::raster::tests::lod_matches_libdragons_hardware_point` pins the calibration
+(level 1 with LOD_FRACTION near 255 just under two texels per pixel) independently of the
+title pins.
+
+GoldenEye (every pin) and Paper Mario (house onward) mip-map. Before this, GoldenEye's Dam wall
+showed minification noise and the walkway sparkled; both are gone.
+
 **Antialiasing with Z** (raster.rs): an antialiased edge pixel blends with memory only when its
 depth is within dz of the depth in memory, which is the shared edge of two adjacent triangles of
 one surface. A surface in front replaces the pixel, and its own coverage replaces memory's.
