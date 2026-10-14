@@ -10,7 +10,7 @@ Every test ROM and title Starfruit runs, with its result. CI runs the suite on e
 | `tests/roms/bin/cputest.z64` (Starfruit's own CPU test ROM) | `boot.rs` `cputest_passes` | **pass**: 22 of 22 checks (MULT's operand widths, partial LWR, COP1 rounding/overflow edges, PageMask/EntryHi/Index/Random, the RCP bus's whole-word stores, RDRAM register LD) |
 | krom CPUTest (PeterLemon/N64 @ 7085543): CPU, CP0, CP1, Exceptions, 114 ROMs | `starfruit-test/tests/krom_cpu.rs` (read from the PASS/FAIL words they draw) | **pass**: 78 pass; 17 show one FAIL each, a boot-state row (below); 2 excluded (below); 17 only display values: goldens in `tests/golden.toml`, approved 2026-10-13 |
 | Thar0/N64-CPU-Tests (hardware-recorded states, 30 files) | `starfruit-test/tests/thar0.rs` | **pass**: every file byte-exact, `mult` included; `div` compared on its 11 records with valid operands (below) |
-| nemu64-test (built from source @ 9a8b9f7, base set: 4637 checks in 1040 tests) | `starfruit-test/tests/nemu64.rs` | **pass**: runs to its summary in 250 fields; 63 tests fail (59 distinct), every one under a documented exclusion (below), none of them CPU, COP0, TLB or COP1 |
+| nemu64-test (built from source @ 9a8b9f7, base set: 4637 checks in 1040 tests) | `starfruit-test/tests/nemu64.rs` | **pass**: runs to its summary in 251 fields; 47 tests fail (46 distinct), every one under a documented exclusion (below), none of them CPU, COP0, TLB or COP1 |
 | `tests/roms/bin/audiotest.z64` (Starfruit's, M4) | `starfruit-test/tests/audio.rs`, `starfruit-frontend` `glue` and `app` tests | **pass**: every sample of its stream in order at 48681812 / 1521 Hz, no drift over 3600 fields, the frontend's stream holds the presenter clock for a simulated hour |
 | n64-vi-imagesize, tex_sampling_rom | `suites.rs` (pins) | fetched; used from M2 (RDP) and M7 (VI) |
 
@@ -100,13 +100,16 @@ edges. The silhouette's partial coverage is left for the VI's AA filter (M7).
   128-byte buffer, 2 KiB page blocks, the first block's hole and the realignment, as n64brew
   "Parallel Interface" describes them; `System::pi_dma_to_rdram`), and LH/LB from the cartridge
   (`cart: Read16`/`Read8`: only each word's upper halfword is reachable). MI_MODE repeat mode
-  (`MI Repeat:`, `System::rdram_repeat_write`).
+  (`MI Repeat:`, `System::rdram_repeat_write`). The PI's write latch (`cart-writing:`): a CPU
+  write to the PI bus stays on it for about 200 cycles (PI_STATUS IO busy); the next CPU read of
+  the bus returns that word, once, whatever the address, and later writes do not replace it.
+  Starfruit's ISViewer log at 13FF0000h is not a PI device and does not touch the latch. Save
+  states went to version 3 for it.
 - M2: none. Every RSP and RDP test passes, including the FilledTriangle coverage and scissor
   tests and the DPC register tests.
 - M7: the VR4300 instruction and data caches are not modelled (the brief: "the cache ops as
   needed"; CACHE checks its alignment and privilege and is otherwise a no-op): `cache:`,
-  `data cache:`, `icache:`, `CACHE`, `DCACHE:`, `ICACHE:`. The PI's cart write latch and its
-  decay (`cart-writing:`). `rdram-regs:
+  `data cache:`, `icache:`, `CACHE`, `DCACHE:`, `ICACHE:`. `rdram-regs:
   Read more`: the RDRAM registers as the real boot leaves them read back in a layout nobody has
   explained (the suite says so too).
 

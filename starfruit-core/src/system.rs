@@ -86,7 +86,14 @@ pub struct Pi {
     pub dom: [u32; 8],
     /// The DMA in flight ends at this cycle (0: idle).
     pub busy_until: u64,
+    /// The bus word of the last CPU write to the PI bus, while it is still on the bus: the next
+    /// read of the PI bus returns it (once), until this cycle (PI_STATUS IO busy meanwhile).
+    pub latch: Option<(u32, u64)>,
 }
+
+/// CPU cycles a write to the PI bus stays on it (nemu64-test's `cart-writing: Temp value decay`:
+/// still there after 10 loop iterations, gone after 110, "around 70").
+const PI_WRITE_LATCH: u64 = 200;
 
 #[derive(Clone, Default)]
 #[cfg_attr(feature = "savestate", derive(serde::Serialize, serde::Deserialize))]
@@ -587,7 +594,8 @@ impl System {
                 0x08 | 0x0C => 0x7F,
                 0x10 => {
                     let busy = self.pi.busy_until != 0;
-                    busy as u32 | ((self.mi.intr & intr::PI != 0) as u32) << 3
+                    let io = self.pi.latch.is_some_and(|(_, until)| self.cycles < until);
+                    busy as u32 | (io as u32) << 1 | ((self.mi.intr & intr::PI != 0) as u32) << 3
                 }
                 0x14..=0x30 => self.pi.dom[((off - 0x14) >> 2) as usize & 7],
                 _ => 0,
@@ -1256,6 +1264,19 @@ impl Bus for System {
             }
             0x0500_0000..=0x1FBF_FFFF => {
                 self.probe_dom2(paddr, false);
+                if !(ISV_BASE..=0x13FF_FFFF).contains(&paddr)
+                    && let Some((w, until)) = self.pi.latch.take()
+                    && self.cycles < until
+                {
+                    // A write still on the bus answers the next read, whatever its address
+                    // (nemu64-test's `cart-writing:` tests): its upper bits for LH/LB.
+                    return Ok(match size {
+                        Size::Byte => (w >> 24) as u64,
+                        Size::Half => (w >> 16) as u64,
+                        Size::Word => w as u64,
+                        Size::Dword => (w as u64) << 32 | self.cart_read32((paddr & !7) + 4) as u64,
+                    });
+                }
                 if matches!(size, Size::Half | Size::Byte) {
                     // An LH or LB through the PI reaches only the upper halfword of each word:
                     // it reads the halfword at the address rounded up to 4 (nemu64-test's
@@ -1290,6 +1311,12 @@ impl Bus for System {
                 self.write_reg(paddr & !3, bus_word(value, paddr, size));
             }
             0x0500_0000..=0x1FBF_FFFF => {
+                // The bus keeps the first write's word for a while; later writes do not replace
+                // it (an SD puts its upper word there). ISViewer is Starfruit's log, not a PI
+                // device, so it leaves the bus alone.
+                if !(ISV_BASE..=0x13FF_FFFF).contains(&paddr) && self.pi.latch.is_none_or(|(_, until)| self.cycles >= until) {
+                    self.pi.latch = Some((bus_word(value, paddr, size), self.cycles + PI_WRITE_LATCH));
+                }
                 if size == Size::Word {
                     self.cart_write32(paddr & !3, value as u32);
                 }
@@ -1443,7 +1470,12 @@ mod tests {
         let mut sys = system(b"ZZ");
         sys.write(0x0801_0000, 0xE100_0000, Size::Word).unwrap();
         assert_eq!((sys.save_type, sys.save.len()), (SaveType::Flash1m, 128 << 10));
+        // The write is still on the PI bus: the next read sees it, once.
+        assert_eq!(sys.read(0x0800_0000, Size::Word).unwrap(), 0xE100_0000);
         assert_eq!(sys.read(0x0800_0000, Size::Word).unwrap(), 0x1111_8001);
+        sys.write(0x0801_0000, 0xE100_0000, Size::Word).unwrap();
+        sys.cycles += PI_WRITE_LATCH;
+        assert_eq!(sys.read(0x0800_0000, Size::Word).unwrap(), 0x1111_8001, "the bus forgets the write");
         let mut sys = system(b"ZZ");
         sys.read(0x0800_0000, Size::Word).unwrap();
         assert_eq!((sys.save_type, sys.save.len()), (SaveType::Sram32k, 32 << 10));

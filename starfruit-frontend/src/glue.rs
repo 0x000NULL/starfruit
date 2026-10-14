@@ -35,8 +35,8 @@ pub const PIC_H: usize = 192;
 /// starfruit-core's save-state format. `N64::save_state` is bincode of the machine with no
 /// version field of its own, so the frontend's slot header carries this number: raise it whenever
 /// the core's state layout changes, so older slots are listed as an older version, not loaded.
-/// 2: the AI became a real double-buffered DMA (M4).
-pub const STATE_VERSION: u32 = 2;
+/// 2: the AI became a real double-buffered DMA (M4). 3: the PI's write latch (M7).
+pub const STATE_VERSION: u32 = 3;
 
 /// Starfruit's slot files: `STFR`, [`STATE_VERSION`], a 256x192 BGR555 picture (the frame).
 pub const N64_SLOTS: SlotFormat =
