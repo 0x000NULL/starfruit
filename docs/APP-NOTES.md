@@ -2,7 +2,7 @@
 
 What the Fruit Basket apps (iOS, Android, the launcher's players) need to know to host Starfruit
 well, beyond CORE-ABI. Written for the app ports when Starfruit reaches M6;
-anything here that turns out to need an ABI change goes to `docs/ffi-v1.5-draft.md` instead.
+anything here that turns out to need an ABI change goes to a new CORE-ABI revision after `docs/ffi-v1.5.md` (frozen) instead.
 
 ## Run emulation ahead with a 2-field frame queue
 
