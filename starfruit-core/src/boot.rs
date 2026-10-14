@@ -7,8 +7,9 @@
 //! (0: cartridge), the TV type (0 PAL, 1 NTSC, 2 MPAL), the reset type (0 cold), the CIC seed
 //! and the PIF version. RDRAM is left unconfigured: IPL3 initializes it through the RI.
 
-use crate::cart::Cart;
+use crate::cart::{Cart, Cic};
 use crate::cpu::{Cpu, reg};
+use crate::rsp::Rsp;
 use crate::system::System;
 
 /// IPL3's entry point in DMEM.
@@ -66,6 +67,24 @@ pub fn hle(cpu: &mut Cpu, sys: &mut System) {
     cpu.jump(IPL3_ENTRY);
 }
 
+/// The RSP's scalar registers as the 6105 boot leaves them. The 6105 IPL3 writes three words over
+/// the start of IMEM and runs the RSP from PC 0 (n64brew "CIC-NUS": the 6105 "involves the RSP at
+/// boot"). On a console the rest of IMEM still holds IPL2, which IPL1 copied there (n64brew
+/// "PIF-NUS"), so the RSP runs over the PIF's code and leaves a fixed state that 6105 games check
+/// on their first RSP task. Without a PIF ROM IMEM is zero and the registers stay 0. That fails
+/// the check, and a 6105 game then misbehaves (one froze at field 1352). The values were
+/// determined by testing and by inspecting how 6105 games use them (docs/CLEAN-ROOM.md):
+/// t3 3D8h, a0 03A04820h, a2 25290004h
+/// and a1 in 4C000h-4FFFFh (a1 >> 12 in 76-79; the middle of the range is used).
+pub fn rsp_hle(rsp: &mut Rsp, cart: &Cart) {
+    if cart.cic == Cic::C6105 {
+        rsp.r[4] = 0x03A0_4820;
+        rsp.r[5] = 0x0004_E000;
+        rsp.r[6] = 0x2529_0004;
+        rsp.r[11] = 0x0000_03D8;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +104,20 @@ mod tests {
         assert_eq!(cpu.r[reg::S4], 1);
         assert_eq!(cpu.r[reg::S6], 0x3F);
         assert!(!sys.rdram.plain);
+    }
+
+    #[test]
+    fn rsp_state_after_a_6105_boot() {
+        let mut rom = vec![0u8; 0x2000];
+        rom[0] = 0x80;
+        let mut cart = Cart::new(rom).unwrap();
+        let mut rsp = Rsp::default();
+        rsp_hle(&mut rsp, &cart);
+        assert_eq!(rsp.r, [0; 32], "only the 6105 boot runs the RSP");
+        cart.cic = Cic::C6105;
+        rsp_hle(&mut rsp, &cart);
+        // The values 6105 games accept (docs/CLEAN-ROOM.md).
+        assert_eq!((rsp.r[11], rsp.r[4], rsp.r[6]), (0x3D8, 0x03A0_4820, 0x2529_0004));
+        assert!((76..=79).contains(&(rsp.r[5] >> 12)));
     }
 }

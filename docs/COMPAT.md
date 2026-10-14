@@ -114,6 +114,10 @@ edges. The silhouette's partial coverage is left for the VI's AA filter (M7).
   Nintendo's 6101/6102/6103 IPL3s configure 8 MB with it.
 - **PIF:** the CIC challenge (command bit 02h) answers with the 6105 transform for 6105/7105
   carts and the bit-inverted dummy for the rest. Ocarina of Time waits on it after boot (M2).
+- **The 6105 boot's RSP state** (M6): a 6105 boot leaves the RSP's t3, a0, a1 and a2 as the
+  RSP's run over IPL2 in IMEM does on a console (`boot::rsp_hle`, docs/CLEAN-ROOM.md). Without
+  it, Ocarina of Time froze at field 1352 after stray writes into RDRAM. This is not a per-game hack:
+  it is the 6105 boot's state, and the game's check only supplies the values.
 - **RCP:** the RSP runs microcode (M2: krom RSPTest and nemu64-test's RSP tests); the RDP draws (M2: fill, copy, 1- and 2-cycle; Z;
   coverage as far as SM64's antialiased edges need; LOD and the VI's AA filter are M7); the AI is inert (M4); the PIF's
   joybus answers controller 1 status/read only (M3/M5); VI timing is the line count of H/V_SYNC
@@ -211,7 +215,7 @@ hands over to the game; nothing renders before the RSP and RDP (M2).
 | Title | CIC (IPL3 CRC) | Save | Status |
 |---|---|---|---|
 | Super Mario 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K (M3) | plays: file A, the intro, Mario on the castle grounds (M5 checkpoints; the M3 play run) |
-| The Legend of Zelda: Ocarina of Time (USA) (Rev 2) | 6105 (98BC2C86h) | SRAM | **title only: freezes from field ~1353** (PROGRESS, open threads; due by the M6 exit) |
+| The Legend of Zelda: Ocarina of Time (USA) (Rev 2) | 6105 (98BC2C86h) | SRAM | plays: the title, a new file (SRAM written), the opening, Link under control in his house (M6) |
 | Mario Kart 64 (USA) | 6102 (90BB6CB5h) | EEPROM 4K, Controller Pak | plays: a four-player race in split screen, a Controller Pak in each controller |
 | GoldenEye 007 (USA) | 6102 (90BB6CB5h) | EEPROM 4K | plays: the Dam on Agent, walking and strafing; **known gap: no gun or HUD drawn (M7)** |
 | Star Fox 64 (USA) (Rev 1) | 6101 (6170A4A1h) | EEPROM 4K, Rumble Pak | plays: Corneria, firing and bombs; runs the Rumble Pak |

@@ -30,7 +30,7 @@ PACKAGE_FILES = ["README.md", "LICENSE", "QUICKSTART.md", "CHANGELOG.md"]
 # compat.toml entry -> (status, note). Notes describe the furthest reviewed checkpoint.
 STATUS = {
     "sm64": ("in-game", "file A through the intro; Mario runs and jumps on the castle grounds; the EEPROM save survives a restart"),
-    "oot": ("boots", "the title screen; the game stops there (a known bug, being fixed)"),
+    "oot": ("in-game", "a new file (SRAM written), the opening, and Link in his house in Kokiri Forest"),
     "mk64": ("in-game", "a four-player race in split screen, with Controller Paks"),
     "ge": ("in-game", "the Dam on Agent, walking and strafing; no gun or HUD is drawn yet"),
     "sf64": ("in-game", "Corneria: flying, firing and bombs; the Rumble Pak runs"),

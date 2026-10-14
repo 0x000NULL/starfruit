@@ -76,7 +76,9 @@ impl N64 {
         cpu.cached = !reference;
         let serial_rdp = reference || std::env::var("STARFRUIT_RDP").is_ok_and(|v| v == "serial");
         sys.set_rdp_threaded(!serial_rdp);
-        N64 { cpu, rsp: Rsp::default(), sys, frames: 0, reference }
+        let mut rsp = Rsp::default();
+        boot::rsp_hle(&mut rsp, &sys.cart);
+        N64 { cpu, rsp, sys, frames: 0, reference }
     }
 
     /// The machine as a save state: bincode of the CPU, RSP, System and field count (not the
