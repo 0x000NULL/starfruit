@@ -8,9 +8,9 @@ Every test ROM and title Starfruit runs, with its result. CI runs the suite on e
 |---|---|---|
 | `tests/roms/bin/hello.z64` (Starfruit's, libdragon e356bf3, libdragon's open IPL3) | `starfruit-test/tests/boot.rs` | **pass**: boots through the boot HLE and IPL3's RDRAM initialization, logs `hello: main loop`, keeps drawing |
 | `tests/roms/bin/cputest.z64` (Starfruit's own CPU test ROM) | `boot.rs` `cputest_passes` | **pass**: 22 of 22 checks (MULT's operand widths, partial LWR, COP1 rounding/overflow edges, PageMask/EntryHi/Index/Random, the RCP bus's whole-word stores, RDRAM register LD) |
-| krom CPUTest (PeterLemon/N64 @ 7085543): CPU, CP0, CP1, Exceptions, 114 ROMs | `starfruit-test/tests/krom_cpu.rs` (read from the PASS/FAIL words they draw) | **pass**: 78 pass; 16 show one FAIL each, their Status row (below); 3 excluded (below); 17 only display values: goldens in `tests/golden.toml`, approved 2026-10-13 |
+| krom CPUTest (PeterLemon/N64 @ 7085543): CPU, CP0, CP1, Exceptions, 114 ROMs | `starfruit-test/tests/krom_cpu.rs` (read from the PASS/FAIL words they draw) | **pass**: 78 pass; 17 show one FAIL each, a boot-state row (below); 2 excluded (below); 17 only display values: goldens in `tests/golden.toml`, approved 2026-10-13 |
 | Thar0/N64-CPU-Tests (hardware-recorded states, 30 files) | `starfruit-test/tests/thar0.rs` | **pass**: every file byte-exact, `mult` included; `div` compared on its 11 records with valid operands (below) |
-| nemu64-test (built from source @ 9a8b9f7, base set: 4637 checks in 1040 tests) | `starfruit-test/tests/nemu64.rs` | **pass**: runs to its summary in 134 fields; 293 tests fail, every one under a documented exclusion (below), none of them CPU, COP0, TLB or COP1 |
+| nemu64-test (built from source @ 9a8b9f7, base set: 4637 checks in 1040 tests) | `starfruit-test/tests/nemu64.rs` | **pass**: runs to its summary in 236 fields; 68 tests fail (64 distinct), every one under a documented exclusion (below), none of them CPU, COP0, TLB or COP1 |
 | `tests/roms/bin/audiotest.z64` (Starfruit's, M4) | `starfruit-test/tests/audio.rs`, `starfruit-frontend` `glue` and `app` tests | **pass**: every sample of its stream in order at 48681812 / 1521 Hz, no drift over 3600 fields, the frontend's stream holds the presenter clock for a simulated hour |
 | n64-vi-imagesize, tex_sampling_rom | `suites.rs` (pins) | fetched; used from M2 (RDP) and M7 (VI) |
 
@@ -19,7 +19,11 @@ Every test ROM and title Starfruit runs, with its result. CI runs the suite on e
 **krom CPUTest**
 - `CPUTIMINGNTSC`, `CP1TIMINGNTSC`: exact instruction counts per field. The timing model is
   approximate by design (within 2.5% and 2% per row).
-- `DMAAlignment-PI-ROM-FROM`: PI DMA alignment quirks for odd lengths and addresses (M7).
+- `DMAAlignment-PI-ROM-FROM` (M7): every DMA and sub-word read row passes; it is pinned at exactly
+  one FAIL, its first row, which shows PI_CART_ADDR as the boot left it before the test runs:
+  1000000Ch on krom's capture setup, 10101000h after the cartridge IPL3's 1 MB DMA here. n64brew
+  documents no access that would move it to 1000000Ch, so this is boot state, like the Status
+  rows below.
 - The Status row of 16 exception/COP0 ROMs (`COP0Register`, `ExceptionCompareRegisters`,
   `ExceptionSyscall*`, `ExceptionTLB*Miss*`, `ExceptionTEQ*`, `ExceptionUnaligned*`): krom
   recorded them on an EverDrive, whose boot leaves Status 241000E0h; a console's boot leaves
@@ -92,13 +96,16 @@ draws background-coloured seams across Super Mario 64's head, between triangles 
 edges. The silhouette's partial coverage is left for the VI's AA filter (M7).
 
 **nemu64-test**
+- M7, fixed: misaligned and short PI DMA (`cart_memory: DMA CART -> RDRAM`, every case: the
+  128-byte buffer, 2 KiB page blocks, the first block's hole and the realignment, as n64brew
+  "Parallel Interface" describes them; `System::pi_dma_to_rdram`), and LH/LB from the cartridge
+  (`cart: Read16`/`Read8`: only each word's upper halfword is reachable).
 - M2: none. Every RSP and RDP test passes, including the FilledTriangle coverage and scissor
   tests and the DPC register tests.
 - M7: the VR4300 instruction and data caches are not modelled (the brief: "the cache ops as
   needed"; CACHE checks its alignment and privilege and is otherwise a no-op): `cache:`,
-  `data cache:`, `icache:`, `CACHE`, `DCACHE:`, `ICACHE:`. The PI: misaligned and short DMA
-  (`cart_memory: DMA CART -> RDRAM`), the cart write latch and its decay (`cart-writing:`),
-  sub-word cart reads (`cart: Read8/Read16`). `MI Repeat:` (MI_MODE repeat mode). `rdram-regs:
+  `data cache:`, `icache:`, `CACHE`, `DCACHE:`, `ICACHE:`. The PI's cart write latch and its
+  decay (`cart-writing:`). `MI Repeat:` (MI_MODE repeat mode). `rdram-regs:
   Read more`: the RDRAM registers as the real boot leaves them read back in a layout nobody has
   explained (the suite says so too).
 

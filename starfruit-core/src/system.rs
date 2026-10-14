@@ -868,24 +868,71 @@ impl System {
     fn pi_dma(&mut self, len_reg: u32, to_rdram: bool) {
         let len = (len_reg & 0xFF_FFFF) + 1;
         self.probe_dom2(self.pi.cart_addr, false);
-        let mut cart = self.pi.cart_addr;
-        let mut dram = self.pi.dram_addr;
-        for _ in 0..len {
-            if to_rdram {
-                let b = self.cart_byte(cart);
-                self.dram_set(dram, b);
-            } else {
+        if to_rdram {
+            self.pi_dma_to_rdram(len);
+        } else {
+            let mut cart = self.pi.cart_addr;
+            let mut dram = self.pi.dram_addr;
+            for _ in 0..len {
                 let b = self.dram_byte(dram);
                 self.cart_write_byte(cart, b);
+                cart = cart.wrapping_add(1);
+                dram = (dram + 1) & 0xFF_FFFF;
             }
-            cart = cart.wrapping_add(1);
-            dram = (dram + 1) & 0xFF_FFFF;
+            self.pi.cart_addr = cart;
+            self.pi.dram_addr = dram;
         }
-        self.pi.cart_addr = cart;
-        self.pi.dram_addr = dram;
         // About 4 bytes per 19 cycles from ROM (approximate until M7).
         self.pi.busy_until = self.cycles + (len as u64 * 19 / 4).max(1);
         self.reschedule();
+    }
+
+    /// PI DMA from the cartridge into RDRAM as n64brew "Parallel Interface" (Unaligned DMA
+    /// transfer) describes it: blocks of at most 128 bytes through an internal buffer, never
+    /// crossing a 2 KiB RDRAM page, fetched 16 bits at a time (an odd block fetches and, past the
+    /// first block, writes one byte more). The first block is filled from the buffer index of the
+    /// RDRAM misalignment but its end is counted from index 0, so it writes `block - mis` bytes
+    /// (all `fetch` when it fills its limit) and leaves a hole; the address then rounds up to 8.
+    /// When the first block ends inside its first 8 bytes (an RDRAM page end right after a
+    /// misaligned address), the next block is still offset by the misalignment: at most
+    /// 128 - mis bytes, written from the aligned address. Checked against every case of
+    /// nemu64-test's `cart_memory: DMA CART -> RDRAM` tests.
+    fn pi_dma_to_rdram(&mut self, len: u32) {
+        let mut cart = self.pi.cart_addr;
+        let mut dram = self.pi.dram_addr;
+        let mut rem = len;
+        let mut first = true;
+        let mut carry = 0;
+        let mut buf = [0u8; 128];
+        while rem > 0 {
+            let mis = if first { dram & 7 } else { carry };
+            let limit = (0x800 - (dram & 0x7FF)).min(128 - mis);
+            let block = rem.min(limit);
+            let fetch = (block + 1) & !1;
+            for i in 0..fetch {
+                buf[(mis + i) as usize] = self.cart_byte(cart.wrapping_add(i));
+            }
+            cart = cart.wrapping_add(fetch);
+            if first {
+                let end = if fetch >= limit { fetch } else { block };
+                let base = dram & !7;
+                for i in mis..end {
+                    self.dram_set((base + i) & 0xFF_FFFF, buf[i as usize]);
+                }
+                carry = if mis + block <= 8 && block < rem { mis } else { 0 };
+                dram = (base + ((end.max(mis) + 7) & !7)) & 0xFF_FFFF;
+                first = false;
+            } else {
+                for i in 0..fetch {
+                    self.dram_set((dram + i) & 0xFF_FFFF, buf[(mis + i) as usize]);
+                }
+                dram = (dram + ((fetch + 7) & !7)) & 0xFF_FFFF;
+                carry = 0;
+            }
+            rem -= block;
+        }
+        self.pi.cart_addr = cart;
+        self.pi.dram_addr = dram;
     }
 
     /// Sets the save chip, blank: erased (FFh). The frontend loads the game's saved bytes over it.
@@ -1180,6 +1227,17 @@ impl Bus for System {
             }
             0x0500_0000..=0x1FBF_FFFF => {
                 self.probe_dom2(paddr, false);
+                if matches!(size, Size::Half | Size::Byte) {
+                    // An LH or LB through the PI reaches only the upper halfword of each word:
+                    // it reads the halfword at the address rounded up to 4 (nemu64-test's
+                    // `cart: Read16`/`Read8`, krom's DMAAlignment-PI-ROM-FROM), and LB takes its
+                    // byte of the halfword that LH at the even address reads.
+                    let half = self.cart_read32(((paddr & !1) + 3) & !3) >> 16;
+                    return Ok(match size {
+                        Size::Half => half as u64,
+                        _ => (if paddr & 1 == 0 { half >> 8 } else { half & 0xFF }) as u64,
+                    });
+                }
                 let v = self.cart_read32(paddr & !3);
                 let low = if size == Size::Dword { self.cart_read32((paddr & !3) + 4) } else { 0 };
                 Ok(lane(v, paddr, size, low))

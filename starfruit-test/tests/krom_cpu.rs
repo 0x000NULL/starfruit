@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 const EXCLUDED: &[(&str, &str)] = &[
     ("CPUTIMINGNTSC", "exact instructions-per-field counts: the timing model is approximate by design (within 2.5% per row)"),
     ("CP1TIMINGNTSC", "exact instructions-per-field counts: the timing model is approximate by design (within 2% per row)"),
-    ("DMAAlignment-PI-ROM-FROM", "PI DMA alignment quirks for odd lengths and addresses: M7"),
 ];
 
 /// ROMs whose one FAIL is their Status row: krom wrote these on an EverDrive, whose boot leaves
@@ -38,6 +37,12 @@ const EVERDRIVE_STATUS: &[(&str, usize)] = &[
     ("ExceptionUnaligned", 5),
     ("ExceptionUnalignedDelay", 5),
 ];
+
+/// ROMs whose one FAIL is a register row recorded before the test runs: DMAAlignment-PI-ROM-FROM's
+/// first row shows PI_CART_ADDR as the boot left it, 1000000Ch on krom's capture setup, where the
+/// cartridge IPL3's 1 MB DMA leaves 10101000h. n64brew documents no access that moves it there.
+/// Every DMA and sub-word read row after it passes (M7).
+const BOOT_ROW: &[(&str, usize)] = &[("DMAAlignment-PI-ROM-FROM", 27)];
 
 /// ROMs without a PASS/FAIL verdict: checked as goldens.
 fn is_display_only(name: &str) -> bool {
@@ -126,9 +131,9 @@ fn krom_cputest() {
                 None => problems.push(format!("{name}: no golden in tests/golden.toml")),
             }
         }
-        if let Some(&(_, passes)) = EVERDRIVE_STATUS.iter().find(|(n, _)| n == name) {
+        if let Some(&(_, passes)) = EVERDRIVE_STATUS.iter().chain(BOOT_ROW).find(|(n, _)| n == name) {
             if *v != (Verdict::Fail { fails: 1, passes }) {
-                problems.push(format!("{name}: {v:?}, want the Status row's FAIL and {passes} PASS"));
+                problems.push(format!("{name}: {v:?}, want the boot-state row's FAIL and {passes} PASS"));
             }
             continue;
         }
@@ -147,8 +152,8 @@ fn krom_cputest() {
         }
     }
     eprintln!(
-        "krom CPUTest: {passed} pass, {} EverDrive Status, {} excluded, {} goldens, of {}",
-        EVERDRIVE_STATUS.len(),
+        "krom CPUTest: {passed} pass, {} boot-state rows, {} excluded, {} goldens, of {}",
+        EVERDRIVE_STATUS.len() + BOOT_ROW.len(),
         EXCLUDED.len(),
         results.iter().filter(|(n, _)| is_display_only(n)).count(),
         results.len()

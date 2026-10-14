@@ -16,10 +16,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("CACHE ", "VR4300 caches are not modelled: M7"),
     ("DCACHE: ", "VR4300 caches are not modelled: M7"),
     ("ICACHE: ", "VR4300 caches are not modelled: M7"),
-    ("cart_memory: DMA CART -> RDRAM", "PI DMA misaligned and short transfers: M7"),
     ("cart-writing: ", "the PI's cart write latch and its decay: M7"),
-    ("cart: Read8", "sub-word PI reads: M7"),
-    ("cart: Read16", "sub-word PI reads: M7"),
     ("MI Repeat: ", "MI_MODE repeat mode: M7"),
     ("rdram-regs: Read more", "RDRAM register readback as the real boot leaves it: M7"),
 ];
