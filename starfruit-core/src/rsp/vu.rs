@@ -652,7 +652,36 @@ impl Vu {
 
     // ---- LWC2 / SWC2 ----------------------------------------------------------------------
 
+    /// LWC2. The common whole-lane cases (about 60% of Ocarina of Time's vector loads) move
+    /// big-endian halfwords straight into lanes: LDV and LSV at an even element that stays inside
+    /// the register, LQV at element 0 from a 16-byte-aligned address. Everything else, and the
+    /// reference these are tested against, is `load_reference`.
+    #[inline]
     pub fn load(&mut self, mem: &[u8], op: u32, base: u32) {
+        let vt = ((op >> 16) & 31) as usize;
+        let kind = (op >> 11) & 31;
+        let e = ((op >> 7) & 15) as usize;
+        let off = ((op & 0x7F) << 25) as i32 >> 25;
+        let n = match kind {
+            1 => 2,
+            3 => 8,
+            4 => 16,
+            _ => return self.load_reference(mem, op, base),
+        };
+        let addr = (base.wrapping_add((off * if kind == 4 { 16 } else { n }) as u32) & 0xFFF) as usize;
+        let ok = e & 1 == 0 && e + n as usize <= 16 && addr + n as usize <= 0x1000 && (kind != 4 || (e == 0 && addr & 15 == 0));
+        if !ok {
+            return self.load_reference(mem, op, base);
+        }
+        for i in 0..n as usize / 2 {
+            self.v[vt][e / 2 + i] = u16::from_be_bytes([mem[addr + 2 * i], mem[addr + 2 * i + 1]]);
+        }
+    }
+
+    /// Every LWC2, byte by byte: the reference `load`'s fast paths are tested against, and the
+    /// path for the rest.
+    #[doc(hidden)]
+    pub fn load_reference(&mut self, mem: &[u8], op: u32, base: u32) {
         let vt = ((op >> 16) & 31) as usize;
         let kind = (op >> 11) & 31;
         let e = ((op >> 7) & 15) as usize;
@@ -743,7 +772,36 @@ impl Vu {
         }
     }
 
+    /// SWC2, with `load`'s whole-lane cases: SSV and SDV at an even element inside the register,
+    /// SQV at element 0 to a 16-byte-aligned address. The rest is `store_reference`.
+    #[inline]
     pub fn store(&mut self, mem: &mut [u8], op: u32, base: u32) {
+        let vt = ((op >> 16) & 31) as usize;
+        let kind = (op >> 11) & 31;
+        let e = ((op >> 7) & 15) as usize;
+        let off = ((op & 0x7F) << 25) as i32 >> 25;
+        let n = match kind {
+            1 => 2,
+            3 => 8,
+            4 => 16,
+            _ => return self.store_reference(mem, op, base),
+        };
+        let addr = (base.wrapping_add((off * if kind == 4 { 16 } else { n }) as u32) & 0xFFF) as usize;
+        let ok = e & 1 == 0 && e + n as usize <= 16 && addr + n as usize <= 0x1000 && (kind != 4 || (e == 0 && addr & 15 == 0));
+        if !ok {
+            return self.store_reference(mem, op, base);
+        }
+        for i in 0..n as usize / 2 {
+            let [h, l] = self.v[vt][e / 2 + i].to_be_bytes();
+            mem[addr + 2 * i] = h;
+            mem[addr + 2 * i + 1] = l;
+        }
+    }
+
+    /// Every SWC2, byte by byte: the reference `store`'s fast paths are tested against, and the
+    /// path for the rest.
+    #[doc(hidden)]
+    pub fn store_reference(&mut self, mem: &mut [u8], op: u32, base: u32) {
         let vt = ((op >> 16) & 31) as usize;
         let kind = (op >> 11) & 31;
         let e = ((op >> 7) & 15) as usize;
@@ -930,6 +988,42 @@ mod fast_tests {
         *x ^= *x >> 7;
         *x ^= *x << 17;
         *x
+    }
+
+    /// LSV/LDV/LQV and SSV/SDV/SQV at every element, from random addresses (aligned ones mixed
+    /// in, and ones near the end of DMEM): `load`/`store` leave the register and DMEM as
+    /// `load_reference`/`store_reference` do.
+    #[test]
+    fn fast_loads_and_stores_match_the_reference() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut mem = vec![0u8; 0x1000];
+        for round in 0..20_000 {
+            for b in mem.iter_mut() {
+                *b = rng(&mut x) as u8;
+            }
+            let mut vu = Vu::default();
+            for r in 0..32 {
+                for l in 0..8 {
+                    vu.v[r][l] = rng(&mut x) as u16;
+                }
+            }
+            let r = rng(&mut x);
+            let kind = [1u32, 3, 4][(r % 3) as usize];
+            let e = ((r >> 8) & 15) as u32;
+            // base: aligned or not, anywhere up to the end of DMEM; offset small.
+            let base = if r & 0x10000 != 0 { ((r >> 20) as u32 & 0xFF) * 16 } else { (r >> 20) as u32 & 0xFFF };
+            let off = ((r >> 40) & 0x7F) as u32;
+            let vt = ((r >> 48) & 31) as u32;
+            let op = vt << 16 | kind << 11 | e << 7 | off;
+            let (mut a, mut b) = (vu.clone(), vu.clone());
+            a.load(&mem, op, base);
+            b.load_reference(&mem, op, base);
+            assert!(a.v == b.v, "round {round}: load {op:08x} base {base:03x} differs");
+            let (mut ma, mut mb) = (mem.clone(), mem.clone());
+            a.store(&mut ma, op, base);
+            b.store_reference(&mut mb, op, base);
+            assert!(ma == mb, "round {round}: store {op:08x} base {base:03x} differs");
+        }
     }
 
     /// Every funct the fast paths take, every element, from random registers and accumulators
