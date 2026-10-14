@@ -117,7 +117,8 @@ edges. The silhouette's partial coverage is left for the VI's AA filter (M7).
 - **The 6105 boot's RSP state** (M6): a 6105 boot leaves the RSP's t3, a0, a1 and a2 as the
   RSP's run over IPL2 in IMEM does on a console (`boot::rsp_hle`, docs/CLEAN-ROOM.md). Without
   it, Ocarina of Time froze at field 1352 after stray writes into RDRAM. This is not a per-game hack:
-  it is the 6105 boot's state, and the game's check only supplies the values.
+  it is the 6105 boot's state, and the game's check only supplies the values. The same symptom
+  would show in any 6105 title booted without it, so the state is set for every 6105 cartridge.
 - **RCP:** the RSP runs microcode (M2: krom RSPTest and nemu64-test's RSP tests); the RDP draws (M2: fill, copy, 1- and 2-cycle; Z;
   coverage as far as SM64's antialiased edges need; LOD and the VI's AA filter are M7); the AI is inert (M4); the PIF's
   joybus answers controller 1 status/read only (M3/M5); VI timing is the line count of H/V_SYNC

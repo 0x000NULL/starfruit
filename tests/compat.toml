@@ -22,10 +22,17 @@ saves = true
 name = "oot"
 code = "CZLE"
 rom = "Legend of Zelda, The - Ocarina of Time (USA) (Rev 2).z64"
-script = "none.toml"
+script = "oot-start.toml"
+saves = true
 [title.pins]
 "logo@150" = "95b3e8fc43b4c943"
 "title@1200" = "c1f0d03b3d90c673"
+"name@1860" = "d27c79b5999a5814"
+"open@2040" = "98eed63c425a5e7d"
+"nightmare@5600" = "317e3b8967190690"
+"forest@10350" = "4db76a4680baec38"
+"house@13800" = "f035089835414c40"
+"control@16200" = "cb8ee4124ab87fd9"
 
 [[title]]
 name = "mk64"

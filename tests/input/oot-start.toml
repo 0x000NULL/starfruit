@@ -1,0 +1,39 @@
+# Ocarina of Time (USA, Rev 2): the attract mode to the title, START, a new file (a letter, START
+# to END and A), the file chosen, and the opening.
+[[step]]
+at = 1400
+buttons = ["START"]
+frames = 3
+
+[[step]]
+at = 1500
+buttons = ["A"]
+frames = 3
+every = 60
+until = 1760
+
+[[step]]
+at = 1820
+buttons = ["START"]
+frames = 3
+
+[[step]]
+at = 1880
+buttons = ["A"]
+frames = 3
+every = 80
+until = 2200
+
+# the opening: A advances the dialogue
+[[step]]
+at = 2300
+buttons = ["A"]
+frames = 3
+every = 60
+until = 15600
+
+# Link's house: walk to the door (down, the camera behind him) and out onto the porch
+[[step]]
+at = 15700
+stick = [0, -80]
+frames = 300
