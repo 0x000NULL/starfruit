@@ -8,9 +8,9 @@ use std::ptr::{null, null_mut};
 const HELLO: &[u8] = include_bytes!("../../tests/roms/bin/hello.z64");
 const AUDIOTEST: &[u8] = include_bytes!("../../tests/roms/bin/audiotest.z64");
 
-/// The golden: hello.z64 after 60 frames with no input, FNV-1a 64 over the whole frame
-/// (approved before it is pinned in fbcore).
-const HELLO_GOLDEN: u64 = 0;
+/// The golden: hello.z64 after 60 frames with no input, FNV-1a 64 over the whole 320 x 237 frame
+/// (approved 2026-10-13, reproduced independently; fbcore pins the same).
+const HELLO_GOLDEN: u64 = 0xd48b_2152_7211_f159;
 
 struct Core(*mut FbCore);
 
@@ -146,10 +146,7 @@ fn the_golden() {
     let h = frame_fnv(&c.frame());
     let (mut w, mut hh) = (0, 0);
     unsafe { fb_starfruit_frame_size(c.0, &mut w, &mut hh) };
-    println!("hello.z64 @60: {w}x{hh}, FNV-1a 64 {h:016x}");
-    if HELLO_GOLDEN != 0 {
-        assert_eq!(h, HELLO_GOLDEN);
-    }
+    assert_eq!((w, hh, h), (320, 237, HELLO_GOLDEN), "hello.z64 @60: {w}x{hh}, FNV-1a 64 {h:016x}");
 }
 
 #[test]

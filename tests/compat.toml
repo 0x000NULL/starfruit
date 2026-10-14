@@ -1,9 +1,11 @@
 # M5's exit gate (starfruit-test/tests/compat.rs): each exit title from power-on with a blank save,
 # its input script (tests/input/), and the frame at each checkpoint "<name>@<field>" pinned as an
 # xxh3 hash after review of a contact sheet. The pictures are never committed.
+# `code` is the header's game code (serial for scripts/site-data.py's compat.txt).
 
 [[title]]
 name = "sm64"
+code = "NSME"
 rom = "Super Mario 64 (USA).z64"
 script = "sm64-play.toml"
 saves = true
@@ -18,6 +20,7 @@ saves = true
 
 [[title]]
 name = "oot"
+code = "CZLE"
 rom = "Legend of Zelda, The - Ocarina of Time (USA) (Rev 2).z64"
 script = "none.toml"
 [title.pins]
@@ -26,6 +29,7 @@ script = "none.toml"
 
 [[title]]
 name = "mk64"
+code = "NKTE"
 rom = "Mario Kart 64 (USA).z64"
 script = "mk64-4p.toml"
 [title.pins]
@@ -39,6 +43,7 @@ script = "mk64-4p.toml"
 
 [[title]]
 name = "ge"
+code = "NGEE"
 rom = "GoldenEye 007 (USA).z64"
 script = "ge-dam.toml"
 [title.pins]
@@ -56,6 +61,7 @@ script = "ge-dam.toml"
 
 [[title]]
 name = "sf64"
+code = "NFXE"
 rom = "Star Fox 64 (USA) (Rev 1).z64"
 script = "sf64-corneria.toml"
 rumbles = true
@@ -73,6 +79,7 @@ rumbles = true
 
 [[title]]
 name = "pm"
+code = "NMQE"
 rom = "Paper Mario (USA).z64"
 script = "pm-prologue.toml"
 saves = true
