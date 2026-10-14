@@ -133,7 +133,8 @@ fn run() -> Result<bool> {
     }
     if let Some(p) = &args.vi {
         let tv = n64.vi_output();
-        println!("vi {}x{} {:016x}", tv.width, tv.height, starfruit_test::frame_hash(&tv));
+        let ctrl = n64.sys.vi.regs[starfruit_core::system::vi_reg::CTRL];
+        println!("vi {}x{} {:016x} ctrl {ctrl:08x}", tv.width, tv.height, starfruit_test::frame_hash(&tv));
         starfruit_test::write_png(&tv, p)?;
     }
     if let Some(e) = &args.expect {

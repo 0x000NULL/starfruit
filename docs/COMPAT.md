@@ -128,10 +128,16 @@ reviewed 2026-10-14): the framebuffer placed by H_VIDEO/V_VIDEO in the standard'
 (640 screen pixels from n64brew's typical H_START to H_END; the typical V_VIDEO half-lines as
 237 lines, 474 interlaced) and sampled through X/Y_SCALE and X/Y_OFFSET, nearest in REPLICATE,
 bilinear otherwise. The desktop shows it by default; `frame()` (the framebuffer window) stays
-for the goldens and the FFI. Not modelled yet: the AA filter on partial coverage, divot,
-dedither, gamma and its dither, the few blank pixels after H_START, and the X_SCALE errata
-(REPLICATE 16-bit with X_SCALE <= 200h and H_START < 128; X_SCALE above 800h/E00h). Interlace
-bobs the current field (no weave of the previous one).
+for the goldens and the FFI. GAMMA_ENABLE takes each channel's square root (n64brew: the VI
+"square roots the linear color space"), rounded to 8 bits. The exact curve is unverified: Star Fox
+64, the one exit title that sets it (VI_CTRL 0001300Eh), turns its near-black space backdrop
+mid-grey with it, which wants a hand-play check against a console. Not modelled, because no clean
+source describes their algorithms beyond their purpose: the AA filter on partial coverage
+(every exit title sets AA_ALWAYS; the likely cause of SM64's cheek specks), divot (SM64, OoT,
+MK64, GoldenEye, Paper Mario), dedither (all six), gamma's dither. Also not modelled: the few
+blank pixels after H_START, and the X_SCALE errata (REPLICATE 16-bit with X_SCALE <= 200h and
+H_START < 128; X_SCALE above 800h/E00h). Interlace bobs the current field (no weave of the
+previous one).
 
 ## Known gaps (M1)
 

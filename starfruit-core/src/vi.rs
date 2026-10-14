@@ -11,9 +11,11 @@
 //! Sampling: screen pixel `sx` of the picture reads framebuffer x = X_OFFSET + (sx - H_START) *
 //! X_SCALE in 2.10 fixed point, and line `l` reads y = Y_OFFSET + l * Y_SCALE. AA_MODE
 //! REPLICATE takes the pixel at the integer part; the other modes interpolate the four
-//! neighbours by the fraction's top 5 bits. Not modelled yet: the AA filter on partial coverage,
-//! divot, dedither, gamma and its dither, the few blank pixels after H_START, and the X_SCALE
-//! errata (docs/COMPAT.md).
+//! neighbours by the fraction's top 5 bits. GAMMA_ENABLE takes the square root of each channel
+//! in its 0-1 range (n64brew: the VI "square roots the linear color space"), rounded to 8 bits.
+//! Not modelled: the AA filter on partial coverage, divot, dedither (no clean source describes
+//! their algorithms beyond their purpose), gamma's dither, the few blank pixels after H_START,
+//! and the X_SCALE errata (docs/COMPAT.md).
 
 use crate::Frame;
 use crate::system::{System, vi_reg};
@@ -53,6 +55,7 @@ pub fn output(sys: &System) -> Frame {
     let origin = r[vi_reg::ORIGIN] & 0xFF_FFFF;
     let bpp = if kind == 2 { 2 } else { 4 };
     let replicate = (ctrl >> 8) & 3 == 3;
+    let gamma = ctrl & (1 << 3) != 0;
     // The picture's lines; the RDP worker may still be drawing into the framebuffer.
     let pic_lines = (v1 - v0) / 2;
     let fb_rows = (y_off + pic_lines * ys) / 1024 + 2;
@@ -94,6 +97,7 @@ pub fn output(sys: &System) -> Frame {
                 }
                 out
             };
+            let c = if gamma { c.map(|v| GAMMA[v as usize] as u32) } else { c };
             for row in if interlace { 2 * line..2 * line + 2 } else { line..line + 1 } {
                 let o = ((row * WIDTH + px) * 4) as usize;
                 rgba[o..o + 3].copy_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8]);
@@ -102,3 +106,24 @@ pub fn output(sys: &System) -> Frame {
     }
     Frame { width: WIDTH, height: rows, rgba }
 }
+
+/// GAMMA_ENABLE's curve: round(sqrt(v / 255) * 255).
+static GAMMA: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut v = 0;
+    while v < 256 {
+        // sqrt(v / 255) * 255 = sqrt(v * 255): the integer root, then rounded.
+        let n = v * 255;
+        let mut r = 0;
+        while (r + 1) * (r + 1) <= n {
+            r += 1;
+        }
+        // Round to nearest: r + 1 when n is past (r + 0.5)^2 = r^2 + r + 0.25.
+        if n > r * r + r {
+            r += 1;
+        }
+        t[v] = r as u8;
+        v += 1;
+    }
+    t
+};
