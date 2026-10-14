@@ -18,8 +18,6 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("RSPCP2VEXTQ", "reserved opcode: krom's expectations contradict nemu64-test's"),
     ("RSPCP2VEXTT", "reserved opcode: krom's expectations contradict nemu64-test's"),
     ("RSPCP2VSAC", "reserved opcode: krom's expectations contradict nemu64-test's"),
-    ("DMAAlignment-SP-TO", "SP DMA timing: registers read mid-transfer and a queued second DMA (instant DMA): M7"),
-    ("DMAAlignment-SP-FROM", "SP DMA timing: registers read mid-transfer and a queued second DMA (instant DMA): M7"),
     ("RSPXBUSRDP", "display only (no PASS/FAIL): pinned with the RDP goldens after review"),
 ];
 

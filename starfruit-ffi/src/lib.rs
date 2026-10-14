@@ -67,7 +67,7 @@ pub const PORTS: usize = 4;
 /// Starfruit's state format: magic, version, the cartridge's identity, the RDRAM size, the
 /// machine. Raise the version whenever the machine's serialized layout changes.
 pub const STATE_MAGIC: [u8; 4] = *b"STFR";
-pub const STATE_VERSION: u32 = 3;
+pub const STATE_VERSION: u32 = 4;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

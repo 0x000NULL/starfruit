@@ -151,8 +151,14 @@ pub struct Ai {
 pub struct Sp {
     /// DMEM (0-FFFh) then IMEM (1000h-1FFFh).
     pub mem: Vec<u8>,
+    /// The DMA engine's current addresses: what SP_MEM_ADDR and SP_DRAM_ADDR read back.
     pub mem_addr: u32,
     pub dram_addr: u32,
+    /// The addresses written to those registers: the next DMA starts from them, and a write does
+    /// not show in a read until a DMA starts (krom's DMAAlignment-SP-TO/FROM). A second length
+    /// write with no new addresses repeats the transfer from them.
+    pub mem_addr_next: u32,
+    pub dram_addr_next: u32,
     /// The last RDLEN/WRLEN value (reads back with COUNT 0 and LEN FF8h after a transfer).
     pub rd_len: u32,
     pub wr_len: u32,
@@ -172,6 +178,8 @@ impl Default for Sp {
         Sp {
             mem: vec![0; 0x2000],
             mem_addr: 0,
+            mem_addr_next: 0,
+            dram_addr_next: 0,
             dram_addr: 0,
             rd_len: 0,
             wr_len: 0,
@@ -753,8 +761,8 @@ impl System {
 
     fn sp_write(&mut self, off: u32, v: u32) {
         match off {
-            0x00 => self.sp.mem_addr = v & 0x1FF8,
-            0x04 => self.sp.dram_addr = v & 0xFF_FFF8,
+            0x00 => self.sp.mem_addr_next = v & 0x1FF8,
+            0x04 => self.sp.dram_addr_next = v & 0xFF_FFF8,
             0x08 => self.sp_dma(v, false),
             0x0C => self.sp_dma(v, true),
             0x10 => self.sp_status(v),
@@ -866,13 +874,20 @@ impl System {
         let len = ((len_reg & 0xFFF) | 7) + 1;
         let count = ((len_reg >> 12) & 0xFF) + 1;
         let skip = (len_reg >> 20) & 0xFF8;
+        self.sp.mem_addr = self.sp.mem_addr_next;
+        self.sp.dram_addr = self.sp.dram_addr_next;
         let bank = self.sp.mem_addr & 0x1000;
         if bank != 0 && !to_rdram {
             self.sp.imem_clean = false;
         }
         let mut mem = self.sp.mem_addr & 0xFF8;
         let mut dram = self.sp.dram_addr;
-        for _ in 0..count {
+        for row in 0..count {
+            if row > 0 {
+                // The skip goes between rows only (krom's DMAAlignment-SP-TO: the address after
+                // the last row is where that row ended).
+                dram += skip;
+            }
             for _ in 0..len {
                 let m = (bank | (mem & 0xFFF)) as usize;
                 if to_rdram {
@@ -884,16 +899,14 @@ impl System {
                 mem = (mem + 1) & 0xFFF;
                 dram += 1;
             }
-            dram += skip;
         }
         self.sp.mem_addr = bank | mem;
         self.sp.dram_addr = dram & 0xFF_FFFF;
         let done = 0xFF8 | (len_reg & 0xFFF0_0000);
-        if to_rdram {
-            self.sp.wr_len = done;
-        } else {
-            self.sp.rd_len = done;
-        }
+        // RDLEN and WRLEN read back the same register: the last transfer's, whichever way it went
+        // (krom's DMAAlignment-SP-FROM).
+        self.sp.wr_len = done;
+        self.sp.rd_len = done;
         // About 8 bytes per cycle.
         self.sp.busy_until = self.cycles + (len * count / 8) as u64 + 1;
         self.reschedule();

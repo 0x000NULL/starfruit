@@ -33,16 +33,19 @@ Every test ROM and title Starfruit runs, with its result. CI runs the suite on e
 **Thar0**: DIV with an operand that is not a sign-extended word is UNPREDICTABLE in MIPS III; the
 VR4300's result for it is not modelled, so only DIV's 11 valid-operand records are compared.
 
-**krom RSPTest** (M2, `krom_rsp.rs`; 47 of 56 pass)
+**krom RSPTest** (M2, `krom_rsp.rs`; 49 of 56 pass)
 - `RSPCP2V073`, `RSPCP2VACC`, `RSPCP2VEXTN`, `RSPCP2VEXTQ`, `RSPCP2VEXTT`, `RSPCP2VSAC`: reserved
   vector opcodes. nemu64-test, which asserts against a console, has all of these write vs+vt to
   the accumulator's low lane and zero vd, and Starfruit passes it. krom's stored expectations
   differ (VACC looks like the low lane accumulating vs from the previous row) and cannot both be
   right. nemu64-test wins because its tests are cross-checked on hardware. No game uses these
   encodings.
-- `DMAAlignment-SP-TO`, `DMAAlignment-SP-FROM`: the data rows pass. What fails are the register
-  readbacks taken mid-transfer and a second DMA queued while the first is busy. SP DMA is
-  instant here (M7).
+- `DMAAlignment-SP-TO`, `DMAAlignment-SP-FROM`: **pass** since M7 (49 of 56 now). From their
+  sources (krom @ 7085543, fetched to `tools/tests/krom-src`, gitignored): a write to
+  SP_MEM_ADDR/SP_DRAM_ADDR only latches the next DMA's start and does not show in a read, which
+  shows the engine's current address; a second length write repeats the transfer from the
+  latched addresses; a row's skip goes between rows only; RDLEN and WRLEN read back the same
+  register.
 - `RSPXBUSRDP`: display only (no PASS/FAIL). It draws its reference picture and is pinned
   with the RDP goldens after review.
 
