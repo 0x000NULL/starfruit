@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## v1.0.0 - 2026-10-15
 
-Starfruit's first release will be v1.0.0; there is no public v0.x.
+Starfruit's first release; there is no public v0.x.
 
 - Cartridge images (`.z64`, `.v64`, `.n64`, also zipped), booted without a PIF ROM.
 - The VR4300, the RSP (the games' own microcode) and the RDP (software).
