@@ -104,8 +104,9 @@ impl Drop for Worker {
 
 const PAGE: u32 = 12;
 
-/// Items batched before `flush_lazy` sends them (64 KB of command words at most).
-const LAZY_BATCH: usize = 8192;
+/// Items batched for idle workers before `flush_lazy` wakes them (GoldenEye's Dam: 512 as fast
+/// as 8192, 2048 slower).
+const LAZY_BATCH: usize = 512;
 
 /// Bytes the draws of one batch may write in one image (grown as its draws reach further).
 #[derive(Clone, Copy)]
@@ -240,15 +241,18 @@ impl RdpUnit {
         id == 0x29
     }
 
-    /// `flush` once the batch is worth a hand-off. Each send wakes every worker, about a
-    /// microsecond each, and a game ends a command list (`System::dp_run`) a few thousand times a
-    /// field (GoldenEye's Dam ~2.4k): flushed each time, that cost the emulation thread 1.5-2 ms
-    /// a field per worker. What is batched waits until it is big, until an access needs it
-    /// (`guard` and `clear_at` see its marks, and `guard` sends it before waiting), or until the
-    /// emulation stops (`N64::run_frame`, `N64::step`). When the workers draw it changes no
-    /// pixel, only when the emulation thread waits.
+    /// `flush`, unless the workers are idle and the batch is small. Sending to an idle worker
+    /// wakes it, about a microsecond each. A game ends a command list (`System::dp_run`) a few
+    /// thousand times a field (GoldenEye's Dam ~2.4k), and flushed each time, that cost the
+    /// emulation thread 1.5-2 ms a field per worker. Sending to a busy one is a queue push, so
+    /// while they work (an RDP-heavy field, Ocarina of Time's) everything goes at once, and they
+    /// never wait for work that is ready: batching then cost OoT 2-3 ms at p90. Otherwise the
+    /// batch waits until it is worth a wake, until an access needs it (`guard` and `clear_at`
+    /// see its marks, and `guard` sends it before waiting), or until the emulation stops
+    /// (`N64::run_frame`, `N64::step`). When the workers draw changes no pixel, only when the
+    /// emulation thread waits.
     pub fn flush_lazy(&mut self, mem: &mut [u8]) {
-        if self.batch.len() >= LAZY_BATCH {
+        if self.batch.len() >= LAZY_BATCH || self.done() < self.sent {
             self.flush(mem);
         }
     }
