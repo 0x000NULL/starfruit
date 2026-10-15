@@ -32,7 +32,7 @@ STATUS = {
     "sm64": ("in-game", "file A through the intro; Mario runs and jumps on the castle grounds; the EEPROM save survives a restart"),
     "oot": ("in-game", "a new file (SRAM written), the opening, and Link in his house in Kokiri Forest"),
     "mk64": ("in-game", "a four-player race in split screen, with Controller Paks"),
-    "ge": ("in-game", "the Dam on Agent, walking and strafing; no gun or HUD is drawn yet"),
+    "ge": ("in-game", "the Dam on Agent: the intro cinematic, then the PPK and ammo counter, walking and strafing"),
     "sf64": ("in-game", "Corneria: flying, firing and bombs; the Rumble Pak runs"),
     "pm": ("in-game", "a new file (FlashRAM written) and the prologue, to the castle party"),
 }
