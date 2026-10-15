@@ -43,6 +43,7 @@
 //! save states the launcher contract names there (`<stem>.sN.state`/`.png`). Loading a state never
 //! takes the save file or a Controller Pak back in time.
 
+mod affinity;
 mod app;
 mod brand;
 mod config;
@@ -63,7 +64,7 @@ use basket_app::{audio, icon, library, pacing, prefs, saves, slots};
 use basket_ui as ui;
 
 use anyhow::{Result, anyhow};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use config::Cli;
 use starfruit_test::input::InputScript;
 use std::process::ExitCode;
@@ -86,9 +87,17 @@ fn performance_cores() {
 }
 
 fn main() -> ExitCode {
+    // Before any thread exists: every thread started later inherits it.
+    let cpus = affinity::describe(affinity::pin());
+    eprintln!("starfruit: {cpus}");
     #[cfg(target_os = "macos")]
     performance_cores();
-    let cli = Cli::parse();
+    // `--version` shows the CPU choice too (a bug report's first line).
+    let version: &'static str = Box::leak(format!("{} ({cpus})", env!("CARGO_PKG_VERSION")).into_boxed_str());
+    let cli = match Cli::from_arg_matches(&Cli::command().version(version).get_matches()) {
+        Ok(c) => c,
+        Err(e) => e.exit(),
+    };
     let r = if cli.bench.is_some() {
         bench(&cli)
     } else if cli.headless {

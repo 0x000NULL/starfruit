@@ -12,3 +12,5 @@ Starfruit's first release will be v1.0.0; there is no public v0.x.
 - The desktop player: library, pause panel, save states with a resume point, fast-forward, and a
   frame queue that keeps the picture smooth when a game's frames vary in cost.
 - `starfruit-ffi`, the core for the Fruit Basket mobile apps.
+- On CPUs with two L3 caches the desktop player keeps its threads on the largest
+  (`STARFRUIT_PIN=0` turns it off); desktop builds are profile-guided.

@@ -11,4 +11,12 @@ Starfruit is written from are in `docs/CLEAN-ROOM.md`.
 cargo run --profile dist -p starfruit-frontend -- --headless --frames 60 --dump out.png <game.z64>
 ```
 
+## Troubleshooting
+
+On a CPU with more than one L3 cache (Ryzen parts with two CCDs), the player keeps itself on the
+largest one at startup (the V-Cache CCD on X3D parts): its threads share data every field, and a
+split across caches costs games like GoldenEye a quarter of their speed. The choice is printed
+at startup and in `starfruit --version`. To leave the threads to the scheduler instead, set
+`STARFRUIT_PIN=0`.
+
 MIT licensed.
