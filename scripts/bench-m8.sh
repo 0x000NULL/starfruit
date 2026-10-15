@@ -19,9 +19,11 @@
 # (the default); `--rows` runs a subset, by name, and also takes the two title runs from power-on
 # without input that M8 started with (sm64-title, oot-title).
 #
-# It builds the shipped profile first (`--profile dist`: fat LTO, one codegen unit). Never judge
-# speed under `--release`. It reads the carts and writes nothing beside them. bash 3.2-safe
-# (macOS's /bin/bash).
+# It builds the shipped profile first (`--profile dist`: fat LTO, one codegen unit) with the
+# committed PGO profile, as release.yml does (scripts/pgo-flags.sh; it fails rather than build
+# without it). STARFRUIT_PGO=0 builds without it: what the mobile apps run, so the A18 gate is
+# measured that way. Never judge speed under `--release`. It reads the carts and writes nothing
+# beside them. bash 3.2-safe (macOS's /bin/bash).
 set -euo pipefail
 roms="${1:?usage: scripts/bench-m8.sh ROMS [--rows a,b,...]}"
 shift
@@ -30,9 +32,18 @@ if [ "${1:-}" = "--rows" ]; then
   want="${2:?--rows wants a comma-separated list}"
 fi
 cd "$(dirname "$0")/.."
-cargo build --profile dist -p starfruit-frontend
-starfruit=target/dist/starfruit
-[ -x "$starfruit" ] || starfruit=target/dist/starfruit.exe
+if [ "${STARFRUIT_PGO:-1}" = 0 ]; then
+  echo "PGO off (STARFRUIT_PGO=0)"
+  cargo build --profile dist -p starfruit-frontend
+  starfruit=target/dist/starfruit
+else
+  pgo=$(scripts/pgo-flags.sh)
+  echo "PGO: $pgo"
+  # Its own target directory: the flags differ, and switching would rebuild everything.
+  RUSTFLAGS="${RUSTFLAGS:-} $pgo" cargo build --profile dist -p starfruit-frontend --target-dir target/pgo
+  starfruit=target/pgo/dist/starfruit
+fi
+[ -x "$starfruit" ] || starfruit="$starfruit.exe"
 
 # name | fields | input script ("-" for none) | cartridge | expected hash | what is on screen at the end
 rows=(

@@ -6,3 +6,4 @@
 *.bin binary
 *.ttf binary
 *.otf binary
+*.profdata binary
