@@ -399,7 +399,7 @@ there: it ships on mobile as a title that runs slow in heavy scenes (the Dam's ~
 documented as such in the apps' compat lists, not hidden.
 
 **Speed on the desktop** (the development PC, `starfruit --bench N --input tests/input/<script>.toml`, dist,
-one CCD, c013559 (the block executor's in-place paths), 2026-10-15, best of two runs of
+one CCD, 8db54c5 (fetch pages through the TLB in blocks, the VU's passes out of line), 2026-10-15, best of two runs of
 `scripts/bench-m8.sh`, one row per invocation): each title over its whole scripted run, the
 frame-queue gate's numbers (Q = 2 misses, the smallest slack). The development PC is shared with other work
 and Docker. Runs that met a burst of outside load (worst fields of 50-150 ms, on both builds
@@ -407,12 +407,12 @@ alike) were run again.
 
 | Title | Run | fps | p99 | Q2 misses / slack | What is heavy |
 |---|---|---|---|---|---|
-| Super Mario 64 | `sm64-play`, 3780 fields | 164.3 | 15.9 ms | 0 / +14.6 ms | |
-| Ocarina of Time | `oot-start`, 16200 | 175.5 | 16.9 ms | 0 / +10.9 ms | |
-| Mario Kart 64 | `mk64-4p`, 2700 | 234.8 | 10.1 ms | 0 / +17.4 ms | |
-| GoldenEye 007 | `ge-dam`, 4380 | 83.1 (91-95 alternated with e0bcfef in the same hour) | 35.9 ms | ~1420 | the Dam (open; e0bcfef 92.9 fps, c9d8955 81.0, 29d21f5 75.1, 65.6 before the slices): a field of ~1.06M RSP and ~0.84M stepped CPU instructions, ~17.6 ms on a quiet core against 16.7 (pchist BENCH, 3200-3240). Next: the RSP interpreter and the VU |
-| Star Fox 64 | `sf64-corneria`, 8460 | 171.5 | 13.9 ms | 0 / +14.0 ms | |
-| Paper Mario | `pm-prologue`, 6720 | 170.8 | 15.7 ms | 0 / +14.9 ms | field 695, a scene load (~1.08M CPU and 958k RSP instructions), 1 miss before the slices. Its idle thread is `j self` + NOP, which the idle fast path takes since (PM): 63.4 fps and 4504 misses before |
+| Super Mario 64 | `sm64-play`, 3780 fields | 180.8 | 13.5 ms | 0 / +17.4 ms | |
+| Ocarina of Time | `oot-start`, 16200 | 176.4 | 16.4 ms | 0 / +10.6 ms | |
+| Mario Kart 64 | `mk64-4p`, 2700 | 270.7 | 9.2 ms | 0 / +19.9 ms | |
+| GoldenEye 007 | `ge-dam`, 4380 | 93.3 (97.2 the second run) | 33.6 ms | 1416 | the Dam (open; c013559 83.1 fps, e0bcfef 92.9, c9d8955 81.0, 29d21f5 75.1, 65.6 before the slices): a field of ~1.06M RSP and ~0.84M stepped CPU instructions, ~16.3 ms on a quiet core against 16.7 (pchist BENCH, 3200-3240), the busy fields of each pair 24-34 ms. Next: the block executor's per-block cost (170k entries a field, ~5 instructions each) and the RSP interpreter |
+| Star Fox 64 | `sf64-corneria`, 8460 | 174.5 | 13.3 ms | 0 / +18.2 ms | |
+| Paper Mario | `pm-prologue`, 6720 | 197.4 | 13.7 ms | 0 / +15.6 ms | field 695, a scene load (~1.08M CPU and 958k RSP instructions), 1 miss before the slices. Its idle thread is `j self` + NOP, which the idle fast path takes since (PM): 63.4 fps and 4504 misses before |
 
 **M5 checkpoints** (`starfruit-test/tests/compat.rs`, `tests/compat.toml`, the scripts in
 `tests/input/`; reviewed from a contact sheet, 2026-10-13, 44 frames). Each
