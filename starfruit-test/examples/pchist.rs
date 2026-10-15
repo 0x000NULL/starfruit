@@ -166,6 +166,21 @@ fn main() {
         );
     }
     let total: u64 = pcs.values().sum();
+    // The mix: instructions by mnemonic (the disassembly's first word), FPU ops by format too.
+    let mut mix: HashMap<String, u64> = HashMap::new();
+    for (pc, n) in &pcs {
+        let op = peek(&mut n64, *pc as u64);
+        let d = disasm(op, *pc);
+        let m = d.split_whitespace().next().unwrap_or("?").to_string();
+        *mix.entry(m).or_default() += n;
+    }
+    let mut mix: Vec<_> = mix.into_iter().collect();
+    mix.sort_by(|x, y| y.1.cmp(&x.1));
+    println!("
+instruction mix:");
+    for (m, n) in mix.iter().take(40) {
+        println!("{m:10} {n:>10} {:5.2}%", *n as f64 * 100.0 / total as f64);
+    }
     let mut v: Vec<_> = pcs.into_iter().collect();
     v.sort_by(|x, y| y.1.cmp(&x.1));
     println!("\n{total} instructions; top PCs:");

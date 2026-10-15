@@ -22,7 +22,7 @@
 //! would fault), which `step` then runs; and after any exception, a store into the block, or a
 //! leave of the straight line (a taken branch, a skipped delay slot).
 
-use super::{Access, Bus, Cpu, Cur, FetchPage, sext16, sx32};
+use super::{Access, Bus, Cpu, Cur, FETCH_BITS, FetchPage, sext16, sx32};
 
 /// The longest block, in instructions.
 pub const BLOCK_MAX: usize = 32;
@@ -38,6 +38,9 @@ const STORE: u8 = 0x20;
 /// LWL/LWR/SWL/SWR: the aligned word around the address.
 const WORD_OF: u8 = 0x40;
 const STOP: u8 = 0x80;
+/// MTC0 to Status: run, then the block ends (it may enable an interrupt that is pending, or
+/// change the mode; the next block's entry checks both).
+const STATUS: u8 = 0x0F;
 
 /// One block: `n` words from `paddr` (`u32::MAX`: empty), also as the bytes RDRAM holds.
 #[derive(Clone)]
@@ -68,6 +71,7 @@ fn kind(op: u32) -> u8 {
         // IP bits are constant within the budget); the rest of COP0 (MTC0, ERET, TLB ops) can
         // change the interrupt line or the fetch page.
         0x10 if (op >> 21) & 31 <= 1 && !matches!((op >> 11) & 31, 1 | 9) => PLAIN,
+        0x10 if (op >> 21) & 31 == 4 && (op >> 11) & 31 == 12 => STATUS,
         // COP0, LDL/LDR/SDL/SDR, LL/LLD/SC/SCD. (CACHE only checks for a fault: plain.)
         0x10 | 0x1A | 0x1B | 0x2C | 0x2D | 0x30 | 0x34 | 0x38 | 0x3C => STOP,
         0x20 | 0x24 => LOAD | 1,
@@ -119,7 +123,7 @@ impl Cpu {
     ) -> u64 {
         let mut f = self.fetch_page;
         if !(self.cached
-            && self.cop0.status == f.status
+            && self.cop0.status & FETCH_BITS == f.status
             && self.cop0.asid() == f.asid
             && self.tlb.generation == f.tlb
             && !self.cop0.reverse_endian()
@@ -144,7 +148,7 @@ impl Cpu {
             // Onto another page: KSEG0/KSEG1 in kernel mode translate here, the fetch page set
             // as `fetch` would set it.
             if pc >> 12 != f.vpage && pc == sx32(pc) && (pc as u32) >> 30 == 2 && self.cop0.mode() == 0 {
-                f = FetchPage { vpage: pc >> 12, ppage: pc as u32 & 0x1FFF_F000, status: f.status, asid: f.asid, tlb: f.tlb };
+                f = FetchPage { vpage: pc >> 12, ppage: pc as u32 & 0x1FFF_F000, ..f };
                 self.fetch_page = f;
             }
             if self.delay_slot
@@ -213,7 +217,9 @@ impl Cpu {
             let kind = b.kinds[i];
             let mut last = false;
             let mut done = false;
-            if kind != PLAIN {
+            if kind == STATUS {
+                last = true;
+            } else if kind != PLAIN {
                 if kind == STOP {
                     return false;
                 }
@@ -233,11 +239,21 @@ impl Cpu {
                 if matches!(o, 0x27 | 0x37 | 0x3F) && !self.ops64() {
                     return false;
                 }
+                // LWC1/LDC1/SWC1/SDC1 (an unusable FPU raises in `step`): the FPR as `fpu_mem`
+                // reads and writes it.
+                let fpu = matches!(o, 0x31 | 0x35 | 0x39 | 0x3D);
+                if fpu && !self.cop0.cop_usable(1) {
+                    return false;
+                }
                 if store {
                     last = p < end && p + size as u32 > paddr;
-                    if matches!(o, 0x28 | 0x29 | 0x2B | 0x3F) {
+                    if matches!(o, 0x28 | 0x29 | 0x2B | 0x3F | 0x39 | 0x3D) {
                         let Some(m) = bus.ram_mut(p, size) else { return false };
-                        let v = self.r[rt];
+                        let v = match o {
+                            0x39 => self.fpu.get32(rt, self.cop0.fr()) as u64,
+                            0x3D => self.fpu.get64(rt, self.cop0.fr()),
+                            _ => self.r[rt],
+                        };
                         for (i, x) in m.iter_mut().enumerate() {
                             *x = (v >> ((size - 1 - i) * 8)) as u8;
                         }
@@ -259,6 +275,14 @@ impl Cpu {
                             self.r[rt] = v;
                         }
                         done = true;
+                    } else if fpu {
+                        let v = m.iter().fold(0u64, |v, &x| v << 8 | x as u64);
+                        if o == 0x31 {
+                            self.fpu.set32(rt, self.cop0.fr(), v as u32);
+                        } else {
+                            self.fpu.set64(rt, self.cop0.fr(), v);
+                        }
+                        done = true;
                     }
                 }
             }
@@ -275,7 +299,13 @@ impl Cpu {
                 cost = 1;
             } else {
                 let raised = self.raised;
-                self.execute(bus, op);
+                if op >> 26 == 0x11 {
+                    // COP1 straight to its handler, as `execute` would
+                    let btarget = self.pc.wrapping_add(sext16(op & 0xFFFF) << 2);
+                    self.cop1_op(op, ((op >> 21) & 31) as usize, ((op >> 16) & 31) as usize, btarget);
+                } else {
+                    self.execute(bus, op);
+                }
                 cost = 1 + std::mem::take(&mut self.stall) + bus.take_stall();
                 stop = self.raised != raised;
             }
@@ -299,7 +329,9 @@ impl Cpu {
 
 impl Cpu {
     /// The commonest integer instructions, exactly as `execute` runs them (none of them can raise
-    /// an exception or stall): true when `op` was one. The PC fields are already advanced.
+    /// an exception or stall): true when `op` was one. The PC fields are already advanced. The
+    /// jumps and branches, the HI/LO moves and the 64-bit ALU ops are here too: `execute` is one
+    /// large function, and calling it costs more than these do.
     #[inline(always)]
     fn simple(&mut self, op: u32) -> bool {
         let rs = ((op >> 21) & 31) as usize;
@@ -327,9 +359,62 @@ impl Cpu {
                     0x27 => self.set(rd, !(s | t)),
                     0x2A => self.set(rd, ((s as i64) < (t as i64)) as u64),
                     0x2B => self.set(rd, (s < t) as u64),
+                    0x08 => self.branch(true, s),
+                    0x09 => {
+                        self.set(rd, self.pc.wrapping_add(4));
+                        self.branch(true, s);
+                    }
+                    0x10 => self.set(rd, self.hi),
+                    0x11 => self.hi = s,
+                    0x12 => self.set(rd, self.lo),
+                    0x13 => self.lo = s,
+                    // The 64-bit ones, which are reserved in 32-bit user and supervisor modes.
+                    0x14 | 0x16 | 0x17 | 0x2D | 0x2F | 0x38 | 0x3A | 0x3B | 0x3C | 0x3E | 0x3F if !self.ops64() => {
+                        return false;
+                    }
+                    0x14 => self.set(rd, t << (s & 63)),
+                    0x16 => self.set(rd, t >> (s & 63)),
+                    0x17 => self.set(rd, ((t as i64) >> (s & 63)) as u64),
+                    0x2D => self.set(rd, s.wrapping_add(t)),
+                    0x2F => self.set(rd, s.wrapping_sub(t)),
+                    0x38 => self.set(rd, t << sa),
+                    0x3A => self.set(rd, t >> sa),
+                    0x3B => self.set(rd, ((t as i64) >> sa) as u64),
+                    0x3C => self.set(rd, t << (sa + 32)),
+                    0x3E => self.set(rd, t >> (sa + 32)),
+                    0x3F => self.set(rd, ((t as i64) >> (sa + 32)) as u64),
                     _ => return false,
                 }
             }
+            0x01 => {
+                let btarget = self.pc.wrapping_add(simm << 2);
+                let si = s as i64;
+                match rt {
+                    0x00 => self.branch(si < 0, btarget),
+                    0x01 => self.branch(si >= 0, btarget),
+                    0x02 => self.branch_likely(si < 0, btarget),
+                    0x03 => self.branch_likely(si >= 0, btarget),
+                    0x10..=0x13 => {
+                        // r31 is written either way
+                        let taken = if rt & 1 == 0 { si < 0 } else { si >= 0 };
+                        self.set(super::reg::RA, self.pc.wrapping_add(4));
+                        if rt & 2 == 0 { self.branch(taken, btarget) } else { self.branch_likely(taken, btarget) }
+                    }
+                    _ => return false,
+                }
+            }
+            0x02 | 0x03 => {
+                if op >> 26 == 0x03 {
+                    self.set(super::reg::RA, self.pc.wrapping_add(4));
+                }
+                let target = (self.pc & !0x0FFF_FFFF) | ((op as u64 & 0x03FF_FFFF) << 2);
+                if target == self.cur.pc && op >> 26 == 0x02 {
+                    self.idle_hint = target;
+                }
+                self.branch(true, target);
+            }
+            0x16 => self.branch_likely((s as i64) <= 0, self.pc.wrapping_add(simm << 2)),
+            0x17 => self.branch_likely((s as i64) > 0, self.pc.wrapping_add(simm << 2)),
             0x04 | 0x05 | 0x14 | 0x15 => {
                 let btarget = self.pc.wrapping_add(simm << 2);
                 match op >> 26 {

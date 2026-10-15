@@ -140,6 +140,9 @@ pub struct RdpUnit {
     marked: Vec<u32>,
     /// The byte ranges behind the marks, each with the batch whose draws may write it.
     ranges: Vec<Range>,
+    /// The latest batch any range was marked for: once the workers have finished it, every mark
+    /// is stale (`clear_at`, which cannot prune them).
+    newest: u64,
     /// The finished batches when `guard` last pruned: it prunes again only once more are done.
     pruned: u64,
     /// Nanoseconds the emulation thread waited on the worker (the bench's profile).
@@ -165,6 +168,7 @@ impl RdpUnit {
             marks: vec![false; rdram_size >> PAGE],
             marked: Vec::new(),
             ranges: Vec::new(),
+            newest: 0,
             pruned: 0,
             wait_ns: AtomicU64::new(0),
         }
@@ -309,7 +313,11 @@ impl RdpUnit {
     /// Whether RDRAM [lo, hi) is safe to read now without waiting (instruction fetch).
     #[inline]
     pub fn clear_at(&self, lo: u32, hi: u32) -> bool {
-        self.marked.is_empty() || self.last_writer(lo, hi).is_none_or(|b| b <= self.done())
+        if self.marked.is_empty() {
+            return true;
+        }
+        let done = self.done();
+        done >= self.newest || self.last_writer(lo, hi).is_none_or(|b| b <= done)
     }
 
     /// `guard` for a reader that cannot change the marks (the VI picture, between `dp_run`s, so
@@ -408,6 +416,7 @@ impl RdpUnit {
     /// Adds [lo, hi) of the image at `base` to the batch being built.
     fn mark(&mut self, base: u32, lo: u32, hi: u32) {
         let batch = self.sent + 1;
+        self.newest = batch;
         match self.ranges.iter_mut().rev().find(|r| r.base == base && r.batch == batch) {
             Some(r) if r.lo <= lo && hi <= r.hi => return,
             Some(r) => {

@@ -92,16 +92,22 @@ pub trait Bus {
     }
 }
 
-/// The last instruction page translated: valid while Status, the ASID and the TLB are what they
-/// were when it was filled (every input of `translate` for a fetch).
+/// The last instruction page translated: valid while Status's translation bits, the ASID and
+/// the TLB are what they were when it was filled (every input of `translate` for a fetch).
 #[derive(Clone, Copy)]
 struct FetchPage {
     vpage: u64,
     ppage: u32,
+    /// Status's `FETCH_BITS` when it was filled.
     status: u64,
     asid: u8,
     tlb: u32,
 }
+
+/// What of Status a fetch's translation reads: the mode (EXL, ERL, KSU), the 64-bit addressing
+/// bits (KX, SX, UX) and RE. The interrupt bits (IE, IM), which libultra flips around every
+/// critical section, leave the fetch page as it is.
+const FETCH_BITS: u64 = cop0::SR_EXL | cop0::SR_ERL | cop0::SR_KSU | cop0::SR_UX | cop0::SR_SX | cop0::SR_KX | cop0::SR_RE;
 
 impl Default for FetchPage {
     fn default() -> FetchPage {
@@ -377,7 +383,7 @@ impl Cpu {
         if !(self.cached
             && pc >> 12 == f.vpage
             && (pc + 4) >> 12 == f.vpage
-            && self.cop0.status == f.status
+            && self.cop0.status & FETCH_BITS == f.status
             && self.cop0.asid() == f.asid
             && self.tlb.generation == f.tlb
             && !self.cop0.reverse_endian())
@@ -455,7 +461,7 @@ impl Cpu {
         let f = self.fetch_page;
         if !(self.cached
             && pc >> 12 == f.vpage
-            && self.cop0.status == f.status
+            && self.cop0.status & FETCH_BITS == f.status
             && self.cop0.asid() == f.asid
             && self.tlb.generation == f.tlb
             && !self.cop0.reverse_endian())
@@ -580,7 +586,7 @@ impl Cpu {
         let f = self.fetch_page;
         let paddr = if self.cached
             && pc >> 12 == f.vpage
-            && self.cop0.status == f.status
+            && self.cop0.status & FETCH_BITS == f.status
             && self.cop0.asid() == f.asid
             && self.tlb.generation == f.tlb
         {
@@ -590,7 +596,7 @@ impl Cpu {
             self.fetch_page = FetchPage {
                 vpage: pc >> 12,
                 ppage: paddr & !0xFFF,
-                status: self.cop0.status,
+                status: self.cop0.status & FETCH_BITS,
                 asid: self.cop0.asid(),
                 tlb: self.tlb.generation,
             };
