@@ -4,7 +4,8 @@ usage: python scripts/site-data.py [--out target/site/starfruit] [--no-build] [-
        python scripts/site-data.py --self-test
 
 Writes, like Fig's:
-- starfruit-win-x64-nightly.zip    the player built from HEAD with `--profile dist`, packaged as
+- starfruit-win-x64-nightly.zip    the player built from HEAD with `--profile dist` and the PGO profile
+                                   (into target/pgo, as release.yml and bench-m8.sh), packaged as
                                    release.yml packages Windows (starfruit-<commit>-windows-x64/)
 - starfruit-win-x64-nightly.zip.sha256   `sha256sum --text` format
 - NIGHTLY                          build (commit), date (UTC), platform, asset
@@ -116,10 +117,27 @@ def git(*args):
     return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
 
 
+def pgo_flag():
+    """scripts/pgo-flags.sh's flag, worked out here (a `bash` on Windows may be WSL's): the
+    committed profile, refused under another LLVM major, as release.yml builds the player."""
+    llvm = os.path.join(root, "pgo", "LLVM")
+    prof = os.path.join(root, "pgo", "starfruit.profdata")
+    if not (os.path.exists(llvm) and os.path.exists(prof)):
+        sys.exit("site-data: no profile in pgo/ (run scripts/pgo-train.sh)")
+    want = open(llvm, encoding="utf-8").read().strip()
+    m = re.search(r"^LLVM version: (\S+)", subprocess.run(["rustc", "-vV"], capture_output=True, text=True, check=True).stdout, re.M)
+    have = m.group(1) if m else "unknown"
+    if have.split(".")[0] != want.split(".")[0]:
+        sys.exit(f"site-data: the profile was trained under LLVM {want}, the toolchain is LLVM {have}: run scripts/pgo-train.sh again")
+    return "-Cprofile-use=" + prof.replace("\\", "/")
+
+
 def build_zip(out, commit, build):
+    target = os.path.join(root, "target", "pgo")
     if build:
-        subprocess.run(["cargo", "build", "--profile", "dist", "-p", "starfruit-frontend"], cwd=root, check=True)
-    exe = os.path.join(root, "target", "dist", "starfruit.exe")
+        env = dict(os.environ, RUSTFLAGS=(os.environ.get("RUSTFLAGS", "") + " " + pgo_flag()).strip())
+        subprocess.run(["cargo", "build", "--profile", "dist", "-p", "starfruit-frontend", "--target-dir", target], cwd=root, check=True, env=env)
+    exe = os.path.join(target, "dist", "starfruit.exe")
     if not os.path.exists(exe):
         sys.exit(f"no {exe}: run without --no-build")
     pkg = f"starfruit-{commit}-windows-x64"
