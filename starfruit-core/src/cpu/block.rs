@@ -42,7 +42,8 @@ const STOP: u8 = 0x80;
 /// change the mode; the next block's entry checks both).
 const STATUS: u8 = 0x0F;
 
-/// One block: `n` words from `paddr` (`u32::MAX`: empty), also as the bytes RDRAM holds.
+/// One block: `n` words from `paddr` (`u32::MAX`: empty), also as the bytes RDRAM holds, each
+/// word's kind and the most PClocks it can take (`max_cost`).
 #[derive(Clone)]
 struct Block {
     paddr: u32,
@@ -50,12 +51,39 @@ struct Block {
     words: [u32; BLOCK_MAX],
     bytes: [u8; 4 * BLOCK_MAX],
     kinds: [u8; BLOCK_MAX],
+    costs: [u8; BLOCK_MAX],
 }
 
 impl Default for Block {
     fn default() -> Block {
-        Block { paddr: u32::MAX, n: 0, words: [0; BLOCK_MAX], bytes: [0; 4 * BLOCK_MAX], kinds: [0; BLOCK_MAX] }
+        Block { paddr: u32::MAX, n: 0, words: [0; BLOCK_MAX], bytes: [0; 4 * BLOCK_MAX], kinds: [0; BLOCK_MAX], costs: [0; BLOCK_MAX] }
     }
+}
+
+/// The most PClocks `op` (of kind `k`) can take in a block: 1 for what `run_cached` does in
+/// place (`simple`, and the loads and stores it completes itself; when `simple` turns down a
+/// 64-bit op it is reserved, and raising takes 1 too), `MAX_COST` for what goes to `execute`.
+/// A block runs a word only while its cost fits the budget, so it stops exactly where `step`
+/// must take over, not `MAX_COST` early: libultra's thread switch, say, runs right after a PI
+/// DMA starts, within a few dozen PClocks of the DMA's end.
+fn max_cost(op: u32, k: u8) -> u8 {
+    let o = op >> 26;
+    let cheap = if k & (LOAD | STORE) != 0 {
+        matches!(o, 0x20 | 0x21 | 0x23 | 0x24 | 0x25 | 0x27 | 0x37 | 0x28 | 0x29 | 0x2B | 0x3F | 0x31 | 0x35 | 0x39 | 0x3D)
+    } else if k != PLAIN {
+        false
+    } else {
+        match o {
+            0x00 => matches!(
+                op & 0x3F,
+                0x00 | 0x02 | 0x03 | 0x04 | 0x06 | 0x07 | 0x08 | 0x09 | 0x10..=0x14 | 0x16 | 0x17 | 0x21 | 0x23..=0x27 | 0x2A | 0x2B | 0x2D | 0x2F | 0x38 | 0x3A..=0x3C | 0x3E | 0x3F
+            ),
+            0x01 => matches!((op >> 16) & 31, 0x00..=0x03 | 0x10..=0x13),
+            0x02..=0x07 | 0x09..=0x0F | 0x14..=0x17 => true,
+            _ => false,
+        }
+    };
+    if cheap { 1 } else { MAX_COST as u8 }
 }
 
 /// The block cache (allocated on first use).
@@ -127,7 +155,7 @@ impl Cpu {
             && self.cop0.asid() == f.asid
             && self.tlb.generation == f.tlb
             && !self.cop0.reverse_endian()
-            && budget > MAX_COST)
+            && budget > 0)
         {
             return 0;
         }
@@ -156,7 +184,7 @@ impl Cpu {
                 || pc & 3 != 0
                 || pc >> 12 != f.vpage
                 || (k > 0 && (pc == self.idle_hint || (pc == self.spin_hint && !self.spin_tried)))
-                || spent + MAX_COST > budget
+                || spent >= budget
                 || spent >= target
             {
                 break;
@@ -210,7 +238,7 @@ impl Cpu {
             if self.pc != pc.wrapping_add(4 * i as u64) {
                 return true;
             }
-            if *spent + MAX_COST > budget || *spent >= target {
+            if *spent + b.costs[i] as u64 > budget || *spent >= target {
                 return false;
             }
             let op = b.words[i];
@@ -467,6 +495,7 @@ fn build<B: Bus>(bus: &B, paddr: u32) -> Block {
         b.words[i] = op;
         b.bytes[4 * i..4 * i + 4].copy_from_slice(&op.to_be_bytes());
         b.kinds[i] = k;
+        b.costs[i] = max_cost(op, k);
         i += 1;
         if k == STOP {
             break;
@@ -480,6 +509,7 @@ fn build<B: Bus>(bus: &B, paddr: u32) -> Block {
                 b.words[i] = op;
                 b.bytes[4 * i..4 * i + 4].copy_from_slice(&op.to_be_bytes());
                 b.kinds[i] = kind(op);
+                b.costs[i] = max_cost(op, b.kinds[i]);
                 i += 1;
             }
             break;
