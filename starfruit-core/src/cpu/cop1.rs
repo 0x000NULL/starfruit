@@ -385,6 +385,65 @@ impl Fpu {
 
     /// Executes COP1 arithmetic `op` (fmt in bits 25:21: 16 S, 17 D, 20 W, 21 L).
     pub fn arith(&mut self, op: u32, fr: bool) -> FpuResult {
+        if let Some(r) = self.arith_fast(op, fr) {
+            return r;
+        }
+        self.arith_full(op, fr)
+    }
+
+    /// The common case of single precision, as `op_float` computes it in less time: ADD, SUB,
+    /// MUL and DIV.S rounding to nearest, both operands normal and the result well inside the
+    /// normal range, no exception enabled that it raises. Computed in binary64 and rounded once
+    /// to binary32: exact for MUL (24-bit by 24-bit), for ADD and SUB when the sum is exact in
+    /// binary64 (two-sum's error is zero), and for DIV because rounding to 53 bits and then to
+    /// 24 is the correct rounding when 53 >= 2 x 24 + 2 (Figueroa). Inexact when the binary32
+    /// result differs from the exact value: for DIV, when it times the divisor (exact in
+    /// binary64) is not the dividend. None when it does not apply. Fuzzed against `arith_full`
+    /// (`fast_single_matches_the_full_path`).
+    #[inline]
+    fn arith_fast(&mut self, op: u32, fr: bool) -> Option<FpuResult> {
+        let funct = op & 0x3F;
+        if (op >> 21) & 31 != 16 || funct > 3 || self.fcr31 & FCR31_RM != 0 {
+            return None;
+        }
+        let fs = Self::fs_index(((op >> 11) & 31) as usize, fr);
+        let (ft, fd) = (((op >> 16) & 31) as usize, ((op >> 6) & 31) as usize);
+        let (a, b) = (self.fgr[fs] as u32, self.fgr[ft] as u32);
+        let normal = |v: u32| (v >> 23) & 0xFF != 0 && (v >> 23) & 0xFF != 0xFF;
+        if !normal(a) || !normal(b) {
+            return None;
+        }
+        let (x, y) = (f32::from_bits(a) as f64, f32::from_bits(b) as f64);
+        let v = match funct {
+            0 | 1 => {
+                let y = if funct == 1 { -y } else { y };
+                let s = x + y;
+                let bb = s - x;
+                if (x - (s - bb)) + (y - bb) != 0.0 {
+                    return None;
+                }
+                s
+            }
+            2 => x * y,
+            _ => x / y,
+        };
+        // Well inside the normal range: no tininess, no overflow, no rounding at either edge.
+        if !(v.abs() >= 2.0 * f32::MIN_POSITIVE as f64 && v.abs() <= 0.5 * f32::MAX as f64) {
+            return None;
+        }
+        let r = v as f32;
+        let inexact = if funct == 3 { r as f64 * y != x } else { r as f64 != v };
+        let cause = if inexact { EX_I } else { 0 };
+        if cause & self.enables() != 0 {
+            return None;
+        }
+        let ok = self.finish(cause);
+        self.set(Fmt::S, fd, fr, r.to_bits() as u64);
+        Some(ok)
+    }
+
+    /// `arith` without the fast path.
+    fn arith_full(&mut self, op: u32, fr: bool) -> FpuResult {
         let fmt = (op >> 21) & 31;
         let ft = ((op >> 16) & 31) as usize;
         let fs = ((op >> 11) & 31) as usize;
@@ -758,6 +817,40 @@ const SCALE_DOWN: f64 = 1.0 / 18_446_744_073_709_551_616.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `arith_fast` against `arith_full`, bit for bit (registers and FCR31), over random
+    /// single-precision operands (all exponents, so the fast path's edges are crossed) and
+    /// FCR31s (rounding modes, enables, FS).
+    #[test]
+    fn fast_single_matches_the_full_path() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut taken = 0;
+        for i in 0..400_000 {
+            let mut f = Fpu::default();
+            for r in f.fgr.iter_mut() {
+                let v = next();
+                // half the time near 1.0 (exponents 120-134), else any bits
+                *r = if v & 1 == 0 { (v >> 32) & 0x807F_FFFF | (120 + (v >> 8) % 15) << 23 } else { v >> 32 } | next() << 32;
+            }
+            let w = next() as u32;
+            f.fcr31 = if i % 4 == 0 { w & FCR31_WRITABLE & !(0x3F << FCR31_CAUSE_SHIFT) } else { w & 0x0100_0F7C };
+            let fr = next() & 1 == 0;
+            let o = op(16, (w >> 8) & 31, (w >> 13) & 31, (w >> 18) & 31, (w >> 23) & 3);
+            let mut fast = f.clone();
+            let r1 = fast.arith(o, fr);
+            let mut full = f.clone();
+            let r2 = full.arith_full(o, fr);
+            taken += f.clone().arith_fast(o, fr).is_some() as u32;
+            assert!(r1 == r2 && fast.fgr == full.fgr && fast.fcr31 == full.fcr31, "op {o:08x} fr {fr} fcr31 {:08x}: {:x?} vs {:x?}", f.fcr31, fast.fgr, full.fgr);
+        }
+        assert!(taken > 100_000, "the fast path ran {taken} times");
+    }
 
     fn op(fmt: u32, ft: u32, fs: u32, fd: u32, funct: u32) -> u32 {
         0x4600_0000 & !(31 << 21) | fmt << 21 | ft << 16 | fs << 11 | fd << 6 | funct

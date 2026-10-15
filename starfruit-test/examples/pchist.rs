@@ -79,6 +79,18 @@ fn main() {
         }
         return;
     }
+    if std::env::var_os("CONT").is_some() {
+        // CONT=1: fields from..to timed right after the lead-in, with no state saved or loaded
+        // (as `starfruit --bench` plays them), with the TV picture each field.
+        let t = std::time::Instant::now();
+        for _ in from..to {
+            feed(&mut n64);
+            n64.run_frame();
+            std::hint::black_box(n64.vi_output());
+        }
+        println!("fields {from}-{to} continuous: {:.2} ms per field", t.elapsed().as_secs_f64() * 1e3 / (to - from) as f64);
+        return;
+    }
     if std::env::var_os("BENCH").is_some() {
         // BENCH=1: fields from..to replayed from a state taken at `from`, best of 5 (build with
         // --profile dist): the stepped CPU instructions per second over the window, everything
@@ -87,6 +99,8 @@ fn main() {
         let mut best = f64::MAX;
         let mut stepped = 0;
         let reps: u32 = std::env::var("BENCH").unwrap().parse().unwrap_or(5);
+        // VI=1: the TV picture each field too, as `starfruit --bench` takes it.
+        let vi = std::env::var_os("VI").is_some();
         for _ in 0..reps {
             n64.load_state(&state).unwrap();
             let (r0, i0) = (n64.cpu.retired, n64.cpu.idle_retired);
@@ -94,6 +108,9 @@ fn main() {
             for _ in from..to {
                 feed(&mut n64);
                 n64.run_frame();
+                if vi {
+                    std::hint::black_box(n64.vi_output());
+                }
             }
             best = best.min(t.elapsed().as_secs_f64());
             stepped = (n64.cpu.retired - r0) - (n64.cpu.idle_retired - i0);
@@ -133,6 +150,13 @@ fn main() {
             println!("\n{total} RSP instructions:");
             for (n, name) in v {
                 println!("{name:12} {n:>11} {:6.2}%", n as f64 * 100.0 / total as f64);
+            }
+            let mut stops = starfruit_core::rsp::hist::take_stops();
+            stops.sort_by(|a, b| b.0.cmp(&a.0));
+            println!("
+leads ended by a non-local instruction, by address:");
+            for (n, pc, w) in stops.iter().take(20) {
+                println!("stop {pc:03x} {n:>9} {w:08x}  {}", disasm(*w, *pc));
             }
             if std::env::var_os("RSP_PCS").is_some() {
                 // RSP_PCS=1: every IMEM address run, in order, with its count and last word.
