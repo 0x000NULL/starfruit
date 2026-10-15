@@ -561,6 +561,21 @@ impl System {
         }
     }
 
+    /// `dram_set` of `src` to `addr` on (each address masked to 24 bits): with plain RDRAM and
+    /// the bytes inside it, one guard for them all and a copy (a guard per byte was most of a
+    /// DMA's time while the RDP's marks stood).
+    fn dram_write(&mut self, addr: u32, src: &[u8]) {
+        let a = (addr & 0xFF_FFFF) as usize;
+        if self.rdram.plain && a + src.len() <= self.rdram.mem.len() {
+            self.rdp.guard(&mut self.rdram.mem, a as u32, (a + src.len()) as u32);
+            self.rdram.mem[a..a + src.len()].copy_from_slice(src);
+        } else {
+            for (i, &b) in src.iter().enumerate() {
+                self.dram_set((addr + i as u32) & 0xFF_FFFF, b);
+            }
+        }
+    }
+
     // ---- registers -----------------------------------------------------------------------------
 
     fn read_reg(&mut self, addr: u32) -> u32 {
@@ -892,6 +907,23 @@ impl System {
                 // the last row is where that row ended).
                 dram += skip;
             }
+            let d = (dram & 0xFF_FFFF) as usize;
+            if self.rdram.plain && d + len as usize <= self.rdram.mem.len() {
+                // The row in plain RDRAM: one guard for it (as `dram_set`/`dram_byte` would
+                // guard each byte), then the bytes.
+                self.rdp.guard(&mut self.rdram.mem, d as u32, d as u32 + len);
+                for i in 0..len as usize {
+                    let m = (bank | ((mem + i as u32) & 0xFFF)) as usize;
+                    if to_rdram {
+                        self.rdram.mem[d + i] = self.sp.mem[m];
+                    } else {
+                        self.sp.mem[m] = self.rdram.mem[d + i];
+                    }
+                }
+                mem = (mem + len) & 0xFFF;
+                dram += len;
+                continue;
+            }
             for _ in 0..len {
                 let m = (bank | (mem & 0xFFF)) as usize;
                 if to_rdram {
@@ -970,16 +1002,14 @@ impl System {
             if first {
                 let end = if fetch >= limit { fetch } else { block };
                 let base = dram & !7;
-                for i in mis..end {
-                    self.dram_set((base + i) & 0xFF_FFFF, buf[i as usize]);
+                if end > mis {
+                    self.dram_write(base + mis, &buf[mis as usize..end as usize]);
                 }
                 carry = if mis + block <= 8 && block < rem { mis } else { 0 };
                 dram = (base + ((end.max(mis) + 7) & !7)) & 0xFF_FFFF;
                 first = false;
             } else {
-                for i in 0..fetch {
-                    self.dram_set((dram + i) & 0xFF_FFFF, buf[(mis + i) as usize]);
-                }
+                self.dram_write(dram, &buf[mis as usize..(mis + fetch) as usize]);
                 dram = (dram + ((fetch + 7) & !7)) & 0xFF_FFFF;
                 carry = 0;
             }

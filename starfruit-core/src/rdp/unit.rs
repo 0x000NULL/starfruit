@@ -287,7 +287,7 @@ impl RdpUnit {
     /// the last batch with a draw that may write there (later batches run on).
     #[inline]
     pub fn guard(&mut self, mem: &mut [u8], lo: u32, hi: u32) {
-        if self.marked.is_empty() {
+        if self.marked.is_empty() || !self.marked_at(lo, hi) {
             return;
         }
         // Batches finished since the last prune: drop their marks now, so that once the worker
@@ -313,7 +313,7 @@ impl RdpUnit {
     /// Whether RDRAM [lo, hi) is safe to read now without waiting (instruction fetch).
     #[inline]
     pub fn clear_at(&self, lo: u32, hi: u32) -> bool {
-        if self.marked.is_empty() {
+        if self.marked.is_empty() || !self.marked_at(lo, hi) {
             return true;
         }
         let done = self.done();
@@ -330,6 +330,17 @@ impl RdpUnit {
             assert!(b <= self.sent, "RDP batch not sent before the VI read");
             self.wait_for(b);
         }
+    }
+
+    /// Whether a page of [lo, hi) is marked: inlined, for the CPU's accesses, which are almost
+    /// never to a page a draw may write (`last_writer` then has no range to look at).
+    #[inline(always)]
+    fn marked_at(&self, lo: u32, hi: u32) -> bool {
+        let (a, b) = ((lo >> PAGE) as usize, (hi.max(lo + 1) - 1) as usize >> PAGE);
+        if a == b {
+            return self.marks.get(a).copied().unwrap_or(true);
+        }
+        true
     }
 
     /// The last batch with a draw that may write [lo, hi), if any.
