@@ -134,6 +134,12 @@ fn main() {
             for (n, name) in v {
                 println!("{name:12} {n:>11} {:6.2}%", n as f64 * 100.0 / total as f64);
             }
+            if std::env::var_os("RSP_PCS").is_some() {
+                // RSP_PCS=1: every IMEM address run, in order, with its count and last word.
+                for (n, pc, w) in starfruit_core::rsp::hist::take_pcs() {
+                    println!("rsp {pc:03x} {n:>10} {w:08x}  {}", disasm(w, pc));
+                }
+            }
         }
         return;
     }

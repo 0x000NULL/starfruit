@@ -33,11 +33,16 @@ pub mod hist {
 
     pub static ON: AtomicBool = AtomicBool::new(false);
     static COUNT: [AtomicU64; 160] = [const { AtomicU64::new(0) }; 160];
+    /// By IMEM address (word), with the word last seen there.
+    static PCS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+    static WORDS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
 
     #[inline]
-    pub(super) fn count(op: u32, k: super::K) {
+    pub(super) fn count(op: u32, k: super::K, pc: u32) {
         use super::K;
         if ON.load(Relaxed) {
+            PCS[(pc >> 2) as usize & 1023].fetch_add(1, Relaxed);
+            WORDS[(pc >> 2) as usize & 1023].store(op as u64, Relaxed);
             let i = match k {
                 K::Vector => 64 + (op & 63) as usize,
                 K::Lwc2 | K::Swc2 => 128 + (k == K::Swc2) as usize * 16 + ((op >> 11) & 15) as usize,
@@ -61,6 +66,11 @@ pub mod hist {
         "VOR", "VNOR", "VXOR", "VNXOR", "V2E", "V2F", "VRCP", "VRCPL", "VRCPH", "VMOV", "VRSQ", "VRSQL", "VRSQH",
         "VNOP", "V38", "V39", "V3A", "V3B", "V3C", "V3D", "V3E", "VNULL",
     ];
+
+    /// The PC counts: (count, IMEM address, word).
+    pub fn take_pcs() -> Vec<(u64, u32, u32)> {
+        (0..1024).map(|i| (PCS[i].swap(0, Relaxed), 4 * i as u32, WORDS[i].load(Relaxed) as u32)).filter(|x| x.0 > 0).collect()
+    }
 
     /// The counts, largest first: (count, name).
     pub fn take() -> Vec<(u64, String)> {
@@ -428,7 +438,7 @@ impl Rsp {
             };
             sys.sp.pc = next;
             #[cfg(feature = "rsp-hist")]
-            hist::count(op, k);
+            hist::count(op, k, pc);
             self.execute(sys, op, k, pc);
             self.r[0] = 0;
             pc = next;
@@ -544,7 +554,7 @@ impl Rsp {
         };
         sys.sp.pc = next;
         #[cfg(feature = "rsp-hist")]
-        hist::count(op, k);
+        hist::count(op, k, pc);
         self.execute(sys, op, k, pc);
         self.r[0] = 0;
         self.retired += 1;

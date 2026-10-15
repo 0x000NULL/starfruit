@@ -173,11 +173,20 @@ impl Cpu {
             let pc = self.pc;
             // Status, the ASID and the TLB are as at entry (no COP0 instruction runs here, and
             // an exception ends the chain), so the fetch page still holds while pc is on it.
-            // Onto another page: KSEG0/KSEG1 in kernel mode translate here, the fetch page set
-            // as `fetch` would set it.
-            if pc >> 12 != f.vpage && pc == sx32(pc) && (pc as u32) >> 30 == 2 && self.cop0.mode() == 0 {
-                f = FetchPage { vpage: pc >> 12, ppage: pc as u32 & 0x1FFF_F000, ..f };
-                self.fetch_page = f;
+            // Onto another page: translated here and the fetch page set as `fetch` sets it
+            // (KSEG0/KSEG1 in kernel mode directly, else `translate`, which has no side effects
+            // when the address maps; when it does not, `step` takes the exception). GoldenEye
+            // runs from mapped KUSEG: every jump to another page went through `step`.
+            if pc >> 12 != f.vpage && pc & 3 == 0 {
+                let paddr = if pc == sx32(pc) && (pc as u32) >> 30 == 2 && self.cop0.mode() == 0 {
+                    Some(pc as u32 & 0x1FFF_FFFF)
+                } else {
+                    self.translate(pc, Access::Fetch).ok()
+                };
+                if let Some(p) = paddr {
+                    f = FetchPage { vpage: pc >> 12, ppage: p & !0xFFF, ..f };
+                    self.fetch_page = f;
+                }
             }
             if self.delay_slot
                 || self.next_pc != pc.wrapping_add(4)

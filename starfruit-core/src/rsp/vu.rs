@@ -208,7 +208,10 @@ impl Vu {
     /// alike where the lanes are independent: the multiply-accumulates, the adds and subtracts,
     /// the compares and selects, the clips, the logic ops, VSAR, and the one-lane VMOV and
     /// VRCP/VRSQ family. The rest (VMULQ, VMACQ, VRNDP/N, the reserved encodings), and the
-    /// reference all of these are tested against bit for bit, is `compute_reference`.
+    /// reference all of these are tested against bit for bit, is `compute_reference`. Each pass
+    /// is a function of its own (`inline(never)`): with every one inlined here, each op saved and
+    /// restored all the registers the largest needs (on Win64 eight GPRs and the ten
+    /// callee-saved XMMs), a quarter of the VU's time in GoldenEye.
     #[inline]
     pub fn compute(&mut self, op: u32) {
         match op & 0x3F {
@@ -269,6 +272,7 @@ impl Vu {
 
     /// VMULF/VMULU/VMACF/VMACU, VMUDL/VMADL, VMUDM/VMADM, VMUDN/VMADN, VMUDH/VMADH (`F`, the
     /// funct).
+    #[inline(never)]
     fn multiply<const F: u32>(&mut self, op: u32) {
         let (s, t, vd) = self.operands(op);
         let accumulate = F & 8 != 0;
@@ -332,6 +336,7 @@ impl Vu {
     }
 
     /// VADD and VSUB (`SUB`): with VCO's carries, clamped; the sum's low half to the accumulator.
+    #[inline(never)]
     fn add_sub<const SUB: bool>(&mut self, op: u32) {
         let (s, t, vd) = self.operands(op);
         let mut d = [0u16; 8];
@@ -348,6 +353,7 @@ impl Vu {
     }
 
     /// VABS: vt with vs's sign (0 where vs is 0); -8000h gives 7FFFh, 8000h in the accumulator.
+    #[inline(never)]
     fn abs(&mut self, op: u32) {
         let (s, t, vd) = self.operands(op);
         let mut d = [0u16; 8];
@@ -368,6 +374,7 @@ impl Vu {
 
     /// VADDC and VSUBC (`SUB`): unsigned, unclamped; the carries (VSUBC: the borrows and the
     /// not-equals) to VCO.
+    #[inline(never)]
     fn add_carry<const SUB: bool>(&mut self, op: u32) {
         let (s, t, vd) = self.operands(op);
         let mut d = [0u16; 8];
@@ -389,6 +396,7 @@ impl Vu {
     }
 
     /// VSAR: e 8-10 read the accumulator's high, middle and low words; others give zeros.
+    #[inline(never)]
     fn sar(&mut self, op: u32) {
         let e = (op >> 21) & 15;
         let vd = ((op >> 6) & 31) as usize;
@@ -406,6 +414,7 @@ impl Vu {
 
     /// VLT, VEQ, VNE, VGE (`F`): VCC from the compare, the lane chosen to vd and the
     /// accumulator; VCO cleared.
+    #[inline(never)]
     fn compare<const F: u32>(&mut self, op: u32) {
         let (s, t, vd) = self.operands(op);
         let mut d = [0u16; 8];
@@ -435,6 +444,7 @@ impl Vu {
     }
 
     /// VCL: each lane reads and updates only its own VCC bits (i and i + 8).
+    #[inline(never)]
     fn clip_low(&mut self, op: u32) {
         let (s, t, vd) = self.operands(op);
         let mut d = [0u16; 8];
@@ -466,6 +476,7 @@ impl Vu {
     }
 
     /// VCH.
+    #[inline(never)]
     fn clip_high(&mut self, op: u32) {
         let (s, t, vd) = self.operands(op);
         let mut d = [0u16; 8];
@@ -494,6 +505,7 @@ impl Vu {
     }
 
     /// VCR.
+    #[inline(never)]
     fn clip_reverse(&mut self, op: u32) {
         let (s, t, vd) = self.operands(op);
         let mut d = [0u16; 8];
@@ -518,6 +530,7 @@ impl Vu {
     }
 
     /// VMRG: vs where VCC's low bit is set, else vt.
+    #[inline(never)]
     fn merge(&mut self, op: u32) {
         let (s, t, vd) = self.operands(op);
         let mut d = [0u16; 8];
@@ -530,6 +543,7 @@ impl Vu {
     }
 
     /// VAND, VNAND, VOR, VNOR, VXOR, VNXOR (`F`).
+    #[inline(never)]
     fn logic<const F: u32>(&mut self, op: u32) {
         let (s, t, vd) = self.operands(op);
         let mut d = [0u16; 8];
@@ -838,6 +852,7 @@ impl Vu {
     }
 
     /// VMOV and the VRCP/VRSQ family: one lane in, one lane out.
+    #[inline(never)]
     fn single_lane(&mut self, op: u32) {
         let e = ((op >> 21) & 15) as usize;
         let vt = ((op >> 16) & 31) as usize;
