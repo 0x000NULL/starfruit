@@ -72,6 +72,26 @@ pub mod hist {
         (0..1024).map(|i| (PCS[i].swap(0, Relaxed), 4 * i as u32, WORDS[i].load(Relaxed) as u32)).filter(|x| x.0 > 0).collect()
     }
 
+    /// Leads ended by a non-local instruction, by its IMEM address (word).
+    static STOPS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+    static STOP_WORDS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+
+    #[inline]
+    pub(super) fn stop(op: u32, pc: u32) {
+        if ON.load(Relaxed) {
+            STOPS[(pc >> 2) as usize & 1023].fetch_add(1, Relaxed);
+            STOP_WORDS[(pc >> 2) as usize & 1023].store(op as u64, Relaxed);
+        }
+    }
+
+    /// The stop counts: (count, IMEM address, word).
+    pub fn take_stops() -> Vec<(u64, u32, u32)> {
+        (0..1024)
+            .map(|i| (STOPS[i].swap(0, Relaxed), 4 * i as u32, STOP_WORDS[i].load(Relaxed) as u32))
+            .filter(|x| x.0 > 0)
+            .collect()
+    }
+
     /// The counts, largest first: (count, name).
     pub fn take() -> Vec<(u64, String)> {
         let mut v: Vec<(u64, String)> = (0..160)
@@ -426,6 +446,8 @@ impl Rsp {
             if matches!(k, K::Mfc0 | K::Mtc0 | K::Break) {
                 let due = (3 * (self.ahead + i + 1) - self.debt).div_ceil(2);
                 if !local(sys, op, k, sys.cycles + due) {
+                    #[cfg(feature = "rsp-hist")]
+                    hist::stop(op, pc);
                     break;
                 }
             }
