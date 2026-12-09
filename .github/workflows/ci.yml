@@ -1,0 +1,78 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: cargo test + test ROMs
+    # GitHub-hosted only: this repository is public and never uses self-hosted runners.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: git and curl for the test ROMs, ALSA and udev for the frontend (cpal, gilrs)
+        run: sudo apt-get update && sudo apt-get install -y git curl pkg-config libasound2-dev libudev-dev
+      - name: Test suites cache (keyed on the pins)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/starfruit-tests
+          key: starfruit-tests-${{ hashFiles('scripts/tests-pin.txt', 'scripts/fetch-tests.sh', 'scripts/build-nemu64.sh') }}
+      - name: Test suites (scripts/tests-pin.txt)
+        run: sh scripts/fetch-tests.sh "$RUNNER_TEMP/starfruit-tests"
+      - name: nemu64-test ROM (built from its pinned source; cached with the suites)
+        # Skipped when the cache already holds the ROM at the pin; the build tree is not kept.
+        run: sh scripts/build-nemu64.sh "$RUNNER_TEMP/starfruit-tests" && rm -rf "$RUNNER_TEMP/starfruit-tests/nemu64-target"
+      - name: cargo test, debug (overflow checks; long runs short)
+        # Every unit test and every gate with debug assertions on; the long-run gates
+        # (starfruit_test::long_run) run their first 600 fields here.
+        env:
+          STARFRUIT_TESTS_DIR: ${{ runner.temp }}/starfruit-tests
+          STARFRUIT_TESTS_REQUIRED: "1"
+        run: cargo test --workspace --locked
+      - name: cargo test --release (every gate at full length)
+        env:
+          STARFRUIT_TESTS_DIR: ${{ runner.temp }}/starfruit-tests
+          STARFRUIT_TESTS_REQUIRED: "1"
+        run: cargo test --workspace --release --locked
+      - name: cargo test --release, every RSP lead checked
+        # The RSP's slices (starfruit-core's rsp module) with each lead, once paid for, replayed
+        # one step at a time from its checkpoint and compared, each step checked to be local
+        # (STARFRUIT_RSP_CHECK=1): the core's tests and the test-ROM gates.
+        env:
+          STARFRUIT_TESTS_DIR: ${{ runner.temp }}/starfruit-tests
+          STARFRUIT_TESTS_REQUIRED: "1"
+          STARFRUIT_RSP_CHECK: "1"
+        run: cargo test --release --locked -p starfruit-core --features savestate -p starfruit-test
+      - name: cargo test --release, reference interpreter
+        # The plain interpreter (no fetch-page cache, no idle fast path) holds the same gates; the
+        # long-run gates run their first 600 fields here (starfruit_test::long_run).
+        env:
+          STARFRUIT_TESTS_DIR: ${{ runner.temp }}/starfruit-tests
+          STARFRUIT_TESTS_REQUIRED: "1"
+          STARFRUIT_INTERPRETER: reference
+        run: cargo test --workspace --release --locked
+      - name: starfruit-ffi for iOS (device and simulator)
+        # CORE-ABI: the rlib the Fruit Basket iOS app links must build for both.
+        run: |
+          cargo build --locked -p starfruit-ffi --target aarch64-apple-ios
+          cargo build --locked -p starfruit-ffi --target aarch64-apple-ios-sim
+      - name: starfruit-ffi for Android (check)
+        # Keeps the rlib the Android app links buildable; a check needs no NDK linker.
+        run: cargo check --locked -p starfruit-ffi --target aarch64-linux-android
+      - name: starfruit-core's tests for ARM64 (check)
+        # The core has no architecture-specific code (no std::arch, no asm!); its tests, the block
+        # executor's and the fast paths' included, must keep building for the mobile CPUs.
+        run: cargo check --locked -p starfruit-core --features savestate --tests --target aarch64-linux-android

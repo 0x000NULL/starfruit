@@ -154,7 +154,7 @@ fn headless(cli: &Cli) -> Result<()> {
     let secs = start.elapsed().as_secs_f64();
     let frame = n64.frame();
     println!("{} frames, {}x{}, hash {:016x}", n64.frames, frame.width, frame.height, starfruit_test::frame_hash(&frame));
-    // Speed (PROGRESS's table): wall time including the load, fields per second, VR4300 and RSP
+    // Speed: wall time including the load, fields per second, VR4300 and RSP
     // MIPS.
     println!(
         "{secs:.2} s, {:.1} fields/s, {:.1} MIPS, RSP {:.1} MIPS",

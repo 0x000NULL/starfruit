@@ -134,7 +134,7 @@ pub fn output(sys: &System) -> Frame {
     Frame { width: WIDTH, height: rows, rgba }
 }
 
-/// `output` as first written (b07b8e7): every sample decoded from RDRAM on its own. Kept as
+/// `output` as first written (56caa73): every sample decoded from RDRAM on its own. Kept as
 /// the reference the fast path is compared with (starfruit-test/tests/vi.rs).
 #[doc(hidden)]
 pub fn output_reference(sys: &System) -> Frame {

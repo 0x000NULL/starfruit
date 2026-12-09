@@ -1,7 +1,7 @@
 # starfruit-ffi: CORE-ABI mapping and v1.5
 
 **Status: FROZEN 2026-10-14** (agreed with the iOS and Android apps).
-The draft (09ec9e4) with the iOS review's amendments folded in; Android agreed to them with no
+The draft (cf67068) with the iOS review's amendments folded in; Android agreed to them with no
 ABI changes. Changes from here on are a new CORE-ABI revision.
 
 Starfruit (Nintendo 64, No. 5, `fb_starfruit_`) on fruit-basket-ios `docs/CORE-ABI.md`. Part 1 is
@@ -43,7 +43,7 @@ Host inputs survive `reset` and `state_load` (v1.2 rule (d)): the masks, the axe
 the pak choice and Controller Pak insertion.
 
 **The golden:** `hello.z64` (Starfruit's MIT `tests/roms`, libdragon's open IPL3) after 60
-frames with no input: 320 × 237, FNV-1a 64 `d48b21527211f159` (approved and pinned at 9b9a414).
+frames with no input: 320 × 237, FNV-1a 64 `d48b21527211f159` (approved and pinned at f46f921).
 Its `game_id` is in part 2, item 4.
 
 ## 2. v1.5 additions

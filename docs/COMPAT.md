@@ -406,7 +406,7 @@ as the machine's behaviour, not a gate failure. Exempt on the A18 and phones, as
 (2026-10-14).
 
 **Speed on the desktop** (the development PC, `starfruit --bench N --input tests/input/<script>.toml`, dist,
-8342e4d (code at 4cc2c2f: the desktop build with its PGO profile and the player's own L3 pin, as
+8342e4d (code at 098f37c: the desktop build with its PGO profile and the player's own L3 pin, as
 release.yml ships it, no outside affinity), 2026-10-15 11:46-11:54, best of two runs of
 `scripts/bench-m8.sh`, one row per invocation): each title over its whole scripted run, the
 frame-queue gate's numbers (Q = 2 misses, the smallest slack). The development PC is shared with other work
@@ -420,7 +420,7 @@ Performance mean 121.4, % Processor Time mean 13.1, the Hyper-V guests' virtual 
 | Super Mario 64 | `sm64-play`, 3780 fields | 232.8 | 10.0 ms | 0 / +21.4 ms | |
 | Ocarina of Time | `oot-start`, 16200 | 236.1 | 13.2 ms | 0 / +16.0 ms | |
 | Mario Kart 64 | `mk64-4p`, 2700 | 334.3 | 9.0 ms | 0 / +22.9 ms | |
-| GoldenEye 007 | `ge-dam`, 4380 | 140.3 | 19.1 ms | 0 / +12.1 ms (the other run 139.0, 0 / +8.9) | the Dam: a field of ~1.06M RSP and ~0.84M stepped CPU instructions, ~13.8 ms (pchist BENCH, 3200-3240, PGO), the busy fields of each pair ~20 ms. Earlier: 9fa7222 112.3 fps / 642 misses, 8db54c5 93-97 / 1416 without PGO, c013559 83.1, 65.6 before the slices. In the development PC's slow state 110-121 fps (above) |
+| GoldenEye 007 | `ge-dam`, 4380 | 140.3 | 19.1 ms | 0 / +12.1 ms (the other run 139.0, 0 / +8.9) | the Dam: a field of ~1.06M RSP and ~0.84M stepped CPU instructions, ~13.8 ms (pchist BENCH, 3200-3240, PGO), the busy fields of each pair ~20 ms. Earlier: a57a09c 112.3 fps / 642 misses, 634057b 93-97 / 1416 without PGO, 01bcdd4 83.1, 65.6 before the slices. In the development PC's slow state 110-121 fps (above) |
 | Star Fox 64 | `sf64-corneria`, 8460 | 212.6 | 9.2 ms | 0 / +22.5 ms | |
 | Paper Mario | `pm-prologue`, 6720 | 265.2 | 9.2 ms | 0 / +16.8 ms | field 695, a scene load (~1.08M CPU and 958k RSP instructions), 1 miss before the slices. Its idle thread is `j self` + NOP, which the idle fast path takes since (PM): 63.4 fps and 4504 misses before |
 
@@ -451,7 +451,7 @@ The game probes the chip at boot, so the boot timing changes; field 600 shows th
 will move the same way when SRAM is wired up. The save chip is not part of a save state: it lives
 on disk, and loading a state keeps the live chip, so a state never rolls a save back.
 
-The PIF (fixed at M3, 120b3e5): a write setting bit 0 of PIF RAM's command byte only parses the
+The PIF (fixed at M3, 17a1a16): a write setting bit 0 of PIF RAM's command byte only parses the
 joybus frame; every SI DMA read executes it (n64brew "PIF-NUS"). Until M3 the frame ran once, when
 written, so a game that writes its read-buttons frame once and then only reads (all of them) never
 saw its controller again. The M0-M2 gates could not show it: none of them fed input. The M3 exit

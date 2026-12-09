@@ -1,0 +1,59 @@
+Starfruit
+Copyright (c) 2026 Ethan Aldrich
+
+The source code in this repository is licensed under the MIT License (see LICENSE).
+
+Names and marks
+---------------
+The names "Fruit Basket" and "Starfruit" and the other fruit names of the Fruit Basket emulators,
+their marks and sprites, the application icons, and the artwork in docs/branding/ (and the copies
+of that artwork elsewhere in this repository) are not licensed under the MIT License. You may
+refer to the project by name. A build you distribute from modified source must use a different
+name and icon, and must not suggest that it is the official project.
+
+Fonts
+-----
+The player draws its interface with Archivo, Source Serif 4 and IBM Plex Mono, which come with
+the basket-ui crate (https://github.com/0x000NULL/fruit-basket). They are licensed under the SIL
+Open Font License 1.1; their licence texts are in that repository's basket-ui/assets/fonts/.
+
+Third-party code
+----------------
+starfruit-core/src/cic6105.rs implements the CIC-NUS-6105 challenge transform after
+jago85/UltraCIC_C (https://github.com/jago85/UltraCIC_C, MIT License), cic_c.c lines 292-322 at
+commit 3450b4403a1df190b9abb2dbe071ce07a546179b, under this licence:
+
+    MIT License
+
+    Copyright (c) 2019 Jan Goldacker
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+Test ROMs
+---------
+The test ROMs in tests/roms/ are Starfruit's own (MIT). They are built with libdragon
+(https://github.com/DragonMinded/libdragon, Unlicense), and the built ROMs in tests/roms/bin/
+contain libdragon's code and its open IPL3.
+
+Test data
+---------
+Third-party test suites (krom's PeterLemon/N64, Thar0/N64-CPU-Tests, nemu64-test,
+n64-vi-imagesize, tex_sampling_rom) are downloaded or built by scripts/fetch-tests.* and
+scripts/build-nemu64.* at pinned versions and are never committed; their sources and licences are
+listed in docs/CLEAN-ROOM.md.
