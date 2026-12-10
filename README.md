@@ -1,5 +1,11 @@
 # Starfruit
 
+Starfruit is a Nintendo 64 emulator for Windows, macOS and Linux, part of Fruit Basket: 14 console emulators and one launcher; no PIF ROM needed.
+
+[![Download the Fruit Basket launcher](https://img.shields.io/badge/download-Fruit%20Basket%20launcher-c0392b)](https://projects.ethanaldrich.net/fruit-basket/launcher/)
+
+Or download Starfruit alone: https://projects.ethanaldrich.net/fruit-basket/starfruit/ · Compatibility list: https://projects.ethanaldrich.net/fruit-basket/starfruit/compat.txt.html
+
 Fruit Basket No. 5: a from-scratch Nintendo 64 emulator in Rust. Cartridge images only, with no
 PIF ROM ever: Starfruit boots the cartridge's own IPL3 from a high-level PIF boot. The RSP runs
 the games' own microcode, and the RDP is a software rasteriser.
