@@ -1,54 +1,55 @@
 # Contributing to Starfruit
 
-Starfruit is a from-scratch Nintendo 64 emulator in Rust, Fruit Basket No. 5. Its siblings share
-its layout: Fig (PlayStation) was the template for the workspace, the test harness, CI, the docs,
-releases, the FFI and the desktop frontend, and its R3000A interpreter was the starting point of
-the VR4300. Kumquat (PSP) started at the same time from its own copy of Fig's CPU; the two share
-no code. `docs/COMPAT.md` lists every test ROM and title with its result; `docs/CLEAN-ROOM.md`
-records the sources, crates and exposures.
+Starfruit is a from-scratch Nintendo 64 emulator in Rust, Fruit Basket No. 5. The other fruits
+share its layout. Fig (PlayStation) was the template for the workspace, the test harness, CI, the
+docs, releases, the FFI and the desktop frontend, and its R3000A interpreter was the starting
+point of the VR4300. Kumquat (PSP) started at the same time from its own copy of Fig's CPU, and
+the two share no code. `docs/COMPAT.md` lists every test ROM and title with its result, and
+`docs/CLEAN-ROOM.md` records the sources, crates and exposures.
 
 ## Ground rules
 
-- **Clean room.** Starfruit is written from n64brew.dev, the NEC VR4300 and MIPS R4000 manuals,
+- Starfruit is clean-room. It's written from n64brew.dev, the NEC VR4300 and MIPS R4000 manuals,
   public RSP/RDP command documentation, libdragon and its docs (Unlicense), test-ROM sources
-  (licence checked and recorded first) and Fig's code. **Off-limits** (no source, no diffs, no
-  reading their code): mupen64plus and its plugins (GLideN64, Rice, rsp-hle, rsp-cxd4),
+  (licence checked and recorded first) and Fig's code. These are off-limits (no source, no diffs,
+  no reading their code): mupen64plus and its plugins (GLideN64, Rice, rsp-hle, rsp-cxd4),
   angrylion-rdp, parallel-rdp, parallel-rsp, ares, cen64, simple64, Project64, 1964, CEMU's N64
   parts, Dolphin's N64 Virtual Console, n64js, any other N64 emulator, leaked SDK material
   (libultra or microcode source), disassemblies of the PIF ROM or of Nintendo's IPL3, and wiki
-  pages derived from any of them. A contribution that is derived from one of them cannot be
-  accepted. Every source, crate (with its licence) and exposure goes in `docs/CLEAN-ROOM.md`.
-- **The CPU started from a copy of Fig's R3000A** (fig `fig-core/src/cpu/`: mod.rs, cop0.rs,
-  icache.rs, disasm.rs), grown into the VR4300; a cut-down copy became the RSP scalar unit. The
+  pages derived from any of them. I can't accept a contribution that's derived from one of them.
+  Every source, crate (with its licence) and exposure goes in `docs/CLEAN-ROOM.md`.
+- The CPU started from a copy of Fig's R3000A (fig `fig-core/src/cpu/`: mod.rs, cop0.rs,
+  icache.rs, disasm.rs), grown into the VR4300. A cut-down copy became the RSP scalar unit. The
   copy is recorded in `docs/CLEAN-ROOM.md`.
-- **Cartridge images only, no PIF ROM, ever.** `.z64`, `.n64` and `.v64` (also inside a `.zip`),
-  byte order detected from the header and normalized to big-endian. The boot is high-level: the
-  PIF/IPL1/IPL2 end state, the CIC seed and the IPL3 copy, then the cartridge's own IPL3. The CIC
-  variant comes from the IPL3 checksum; constants come from n64brew, each with a CLEAN-ROOM note.
-- **Save types from Starfruit's own game database** keyed by the header's game code (4K/16K
-  EEPROM, 32K SRAM, 128K FlashRAM, Controller Pak), holding only verified rows; a cartridge not
-  in it is probed on its first save access. Non-obvious rows get a COMPAT note.
-- **Low-level only:** the RSP runs the games' own microcode (no HLE); the RDP is a software
+- Cartridge images only, and no PIF ROM. The formats are `.z64`, `.n64` and `.v64` (also inside a
+  `.zip`), with the byte order detected from the header and normalized to big-endian. The boot is
+  high-level: the PIF/IPL1/IPL2 end state, the CIC seed and the IPL3 copy, then the cartridge's
+  own IPL3. The CIC variant comes from the IPL3 checksum. Constants come from n64brew, each with a
+  CLEAN-ROOM note.
+- Save types come from Starfruit's own game database, keyed by the header's game code (4K/16K
+  EEPROM, 32K SRAM, 128K FlashRAM, Controller Pak). It holds only verified rows, and a cartridge
+  that isn't in it is probed on its first save access. Non-obvious rows get a COMPAT note.
+- Low-level only: the RSP runs the games' own microcode (no HLE), and the RDP is a software
   rasteriser.
-- **No per-game hacks** without a documented justification in `docs/COMPAT.md`.
-- **Gates are gates.** A milestone is done only when its gate passes headless through
-  `cargo test`. Never weaken, skip or special-case a test. Regressions block.
-- **Goldens are pinned only after review** of a contact sheet of the PNGs. PNGs from commercial
-  carts are never committed.
-- **ROMs are never committed.** `STARFRUIT_TESTS_DIR` holds the test ROMs
-  (`scripts/fetch-tests.*`); `STARFRUIT_ROMS` points at your own copies of the titles in
-  `docs/COMPAT.md` (sha1s in a `MANIFEST` beside them). Starfruit reads them and never writes
-  beside them; tests that need them skip when the variable is unset.
-- **Branding.** Read `docs/branding/README.txt` before touching any UI, README, icon, window
-  title or about screen: Paper/Ink/Seed, the Archivo ExtraBold wordmark, red only as seeds
-  (points, never a fill), the `-small` mark below 32 px, the mark only where no game is. The
-  names and marks are not MIT-licensed (see `NOTICE`).
-- **Mobile is the target, speed is the risk.** iOS forbids a JIT, so the interpreter is the
+- No per-game hacks without a documented justification in `docs/COMPAT.md`.
+- A milestone is done only when its gate passes headless through `cargo test`. Don't weaken, skip
+  or special-case a test. A change that causes a regression doesn't go in.
+- Goldens are pinned only after a contact sheet of the PNGs has been reviewed. PNGs from
+  commercial carts are never committed.
+- ROMs are never committed. `STARFRUIT_TESTS_DIR` holds the test ROMs (`scripts/fetch-tests.*`);
+  `STARFRUIT_ROMS` points at your own copies of the titles in `docs/COMPAT.md` (sha1s in a
+  `MANIFEST` beside them). Starfruit only reads them and never writes next to them. Tests that
+  need them are skipped when the variable isn't set.
+- Read `docs/branding/README.txt` before touching any UI, README, icon, window title or about
+  screen: Paper/Ink/Seed, the Archivo ExtraBold wordmark, red only as seeds (points, never a
+  fill), the `-small` mark below 32 px, the mark only where no game is. The names and marks are
+  not MIT-licensed (see `NOTICE`).
+- Mobile is the target and speed is the main risk. iOS forbids a JIT, so the interpreter is the
   mobile engine. Keep VR4300 fetch/decode, the TLB and memory map, the RSP vector unit and the RDP
   rasteriser allocation-free and table-driven. Measure under `--profile dist` (never judge speed
   under `--release`). The cached interpreter (block executor) keeps the plain interpreter as its
-  reference; RDP worker threads must keep frames deterministic.
-- **Commits** are signed.
+  reference. RDP worker threads must keep frames deterministic.
+- Commits are signed.
 
 ## Layout
 
@@ -128,12 +129,12 @@ into a failure (CI sets it). Run `.ps1` scripts with `pwsh -File`. Linux builds 
 `pkg-config` and the ALSA and udev headers (`libasound2-dev libudev-dev`). The VR4300 and
 R4000/R4400 manuals and libdragon at its pin can live in `tools/ref/` (gitignored).
 
-**The PGO profile.** Desktop release builds apply `pgo/starfruit.profdata` through
+Desktop release builds apply the PGO profile `pgo/starfruit.profdata` through
 `scripts/pgo-flags.sh`, which fails when the toolchain's LLVM major differs from `pgo/LLVM`, so a
 release is never built unoptimised by accident. The profile was trained with rustc 1.99.0 (LLVM
-23.1.1), and `release.yml` pins that toolchain. Retraining (`scripts/pgo-train.sh ROMS`) needs
-the six bench titles; it is done by hand, never in CI. Results never depend on the profile: a
-stale one only loses speed. `STARFRUIT_PGO=0` benches without it.
+23.1.1), and `release.yml` pins that toolchain. Retraining (`scripts/pgo-train.sh ROMS`) needs the
+six bench titles; It's done by hand, never in CI. Results never depend on the profile, and a stale
+one only loses speed. `STARFRUIT_PGO=0` benches without it.
 
 ## Shared docs
 

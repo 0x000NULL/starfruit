@@ -2,20 +2,20 @@
 
 Starfruit is a Nintendo 64 emulator, Fruit Basket No. 5. It has its own library, a pause panel,
 save-state slots, fast-forward and resume where you left off. It plays cartridge images: `.z64`,
-`.v64` and `.n64` (any byte order), also inside a `.zip`. No PIF ROM or other system file is
-needed, ever.
+`.v64` and `.n64` (any byte order), also inside a `.zip`. You don't need a PIF ROM or any other
+system file.
 
 ## Run it
 
-- **Windows**: unzip, then double-click `starfruit.exe` or run it from a terminal.
-- **macOS** (x64 and arm64): run `tar xzf starfruit-*.tar.gz`, then `./starfruit`.
+- Windows: unzip, then double-click `starfruit.exe` or run it from a terminal.
+- macOS (x64 and arm64): run `tar xzf starfruit-*.tar.gz`, then `./starfruit`.
   - The binary isn't notarised, so the first launch may need *System Settings › Privacy &
     Security › Open Anyway*.
-- **Linux**: run `tar xzf starfruit-*.tar.gz`, then `./starfruit`. It needs ALSA (`libasound2`)
-  and an X11 or XWayland display.
+- Linux: run `tar xzf starfruit-*.tar.gz`, then `./starfruit`. It needs ALSA (`libasound2`) and an
+  X11 or XWayland display.
 
-With no arguments the **library** opens. Add your game folder in *Settings › System*, or give it
-on the command line:
+If you run it with no arguments, the library opens. Add your game folder in *Settings › System*, or
+give it on the command line:
 
 ```
 starfruit --library "D:\Games\N64"
@@ -60,7 +60,7 @@ screen, F6 write the cartridge save now, F4 reset, F11 full screen, F12 screensh
 The cartridge's save (EEPROM, SRAM or FlashRAM) is one file per game in
 `<data dir>/starfruit/saves/` (`%APPDATA%\starfruit\saves` on Windows): `<game>.eep`, `.sra` or
 `.fla`. A Controller Pak is `<game>.mpk` (player 1) or `<game>.p2.mpk` .. `.p4.mpk` beside it. Save
-states sit beside the cartridge as `<game>.s<N>.state`, each with a picture; slot 9 is the resume
+states go next to the cartridge as `<game>.s<N>.state`, each with a picture. Slot 9 is the resume
 point. A save state never rolls the cartridge save or a Controller Pak back.
 
 ## What runs
