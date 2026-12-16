@@ -3,7 +3,7 @@
 //! Core": registers, element and broadcast fields, the scalar and 128-bit loads and stores,
 //! moves) and from the rules nemu64-test's RSP tests state and check (multiplies, the add/select
 //! groups, packed and transposed loads and stores, the reserved encodings). VRCP and VRSQ use
-//! tables computed from their definition (`rcp_table`, `rsq_table`). docs/CLEAN-ROOM.md.
+//! tables computed from their definition (`rcp_table`, `rsq_table`). docs/SOURCES.md.
 //!
 //! Lane 0 is the most significant (bytes 0-1 of the register in big-endian order).
 
@@ -1135,7 +1135,7 @@ impl Vu {
 // Both look a 9-bit index up in a 512-entry table of 16-bit fractions; the tables are computed
 // here from what they hold (the reciprocal, or reciprocal square root, of the normalised
 // mantissa, as the fraction bits of a value in (1, 2]), rounded at 2^-26 and then truncated to
-// 16 bits. The rounding was chosen by nemu64-test's RCP/RSQ table checks (docs/CLEAN-ROOM.md).
+// 16 bits. The rounding was chosen by nemu64-test's RCP/RSQ table checks (docs/SOURCES.md).
 
 /// `RCP[i]`: 2/m - 1 for m = 1 + i/512, in 16 fraction bits.
 static RCP: [u16; 512] = {

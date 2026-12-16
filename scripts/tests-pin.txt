@@ -1,4 +1,4 @@
-# Test suites fetched into STARFRUIT_TESTS_DIR (licences agreed 2026-10-13, docs/CLEAN-ROOM.md).
+# Test suites fetched into STARFRUIT_TESTS_DIR (licences agreed 2026-10-13, docs/SOURCES.md).
 # name repo commit
 krom PeterLemon/N64 7085543e4a19d8c539fc9e0a4d2869e788b4ed4b
 thar0 Thar0/N64-CPU-Tests fca9f40600f3bad680235b55d5a6ada486094418

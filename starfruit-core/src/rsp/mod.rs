@@ -3,7 +3,7 @@
 //! addressed by the low 12 bits; there are no exceptions, no multiply/divide unit, no 64-bit or
 //! likely-branch instructions, and loads and stores may be misaligned. Its COP0 registers are the
 //! SP and DP registers. Grown, like the VR4300, from the shape of Fig's R3000A copy
-//! (docs/CLEAN-ROOM.md).
+//! (docs/SOURCES.md).
 //!
 //! What the CPU can see (PC, status, the memories) stays in `System`; `Rsp` holds the register
 //! files and IMEM predecoded (`code`), decoded again whenever `Sp::imem_clean` is false (any

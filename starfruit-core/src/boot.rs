@@ -73,7 +73,7 @@ pub fn hle(cpu: &mut Cpu, sys: &mut System) {
 /// "PIF-NUS"), so the RSP runs over the PIF's code and leaves a fixed state that 6105 games check
 /// on their first RSP task. Without a PIF ROM IMEM is zero and the registers stay 0. That fails
 /// the check, and a 6105 game then misbehaves (one froze at field 1352). The values were
-/// determined by testing and by inspecting how 6105 games use them (docs/CLEAN-ROOM.md):
+/// determined by testing and by inspecting how 6105 games use them (docs/SOURCES.md):
 /// t3 3D8h, a0 03A04820h, a2 25290004h
 /// and a1 in 4C000h-4FFFFh (a1 >> 12 in 76-79; the middle of the range is used).
 pub fn rsp_hle(rsp: &mut Rsp, cart: &Cart) {
@@ -116,7 +116,7 @@ mod tests {
         assert_eq!(rsp.r, [0; 32], "only the 6105 boot runs the RSP");
         cart.cic = Cic::C6105;
         rsp_hle(&mut rsp, &cart);
-        // The values 6105 games accept (docs/CLEAN-ROOM.md).
+        // The values 6105 games accept (docs/SOURCES.md).
         assert_eq!((rsp.r[11], rsp.r[4], rsp.r[6]), (0x3D8, 0x03A0_4820, 0x2529_0004));
         assert!((76..=79).contains(&(rsp.r[5] >> 12)));
     }

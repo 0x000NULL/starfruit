@@ -258,7 +258,7 @@ is pinned woven, and its log of VI_V_CURRENT's field bit must alternate.
 - **PIF:** the CIC challenge (command bit 02h) answers with the 6105 transform for 6105/7105
   carts and the bit-inverted dummy for the rest. Ocarina of Time waits on it after boot (M2).
 - **The 6105 boot's RSP state** (M6): a 6105 boot leaves the RSP's t3, a0, a1 and a2 as the
-  RSP's run over IPL2 in IMEM does on a console (`boot::rsp_hle`, docs/CLEAN-ROOM.md). Without
+  RSP's run over IPL2 in IMEM does on a console (`boot::rsp_hle`, docs/SOURCES.md). Without
   it, Ocarina of Time froze at field 1352 after stray writes into RDRAM. This is not a per-game hack:
   it is the 6105 boot's state, and the game's check only supplies the values. The same symptom
   would show in any 6105 title booted without it, so the state is set for every 6105 cartridge.

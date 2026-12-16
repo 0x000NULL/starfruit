@@ -12,7 +12,7 @@ games' own microcode, and the RDP is a software rasteriser.
 
 `QUICKSTART.md` has the keys, the files it opens and how to run it. `CHANGELOG.md` has what changed, and
 `CONTRIBUTING.md` has building, testing and the project's rules. Compatibility is in `docs/COMPAT.md`, and the
-sources Starfruit is written from are in `docs/CLEAN-ROOM.md`.
+sources Starfruit is written from are in `docs/SOURCES.md`.
 
 ```
 cargo run --profile dist -p starfruit-frontend -- --headless --frames 60 --dump out.png <game.z64>

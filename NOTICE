@@ -56,4 +56,4 @@ Test data
 Third-party test suites (krom's PeterLemon/N64, Thar0/N64-CPU-Tests, nemu64-test,
 n64-vi-imagesize, tex_sampling_rom) are downloaded or built by scripts/fetch-tests.* and
 scripts/build-nemu64.* at pinned versions and are never committed; their sources and licences are
-listed in docs/CLEAN-ROOM.md.
+listed in docs/SOURCES.md.

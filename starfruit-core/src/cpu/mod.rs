@@ -1,5 +1,5 @@
 //! The VR4300 interpreter (NEC VR4300 user's manual; MIPS III). Grown from Fig's R3000A
-//! interpreter (docs/CLEAN-ROOM.md "The copy of Fig's CPU").
+//! interpreter (docs/SOURCES.md "The copy of Fig's CPU").
 //!
 //! Pipeline model, as in Fig: `pc` is the instruction about to run and `next_pc` the one after
 //! it, so a branch only rewrites `next_pc` and its delay slot runs next; `delay_slot` says the

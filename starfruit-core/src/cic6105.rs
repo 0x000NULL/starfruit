@@ -5,7 +5,7 @@
 //! The transform is written from jago85/UltraCIC_C (MIT licence), `cic_c.c` lines 292-322 at
 //! commit 3450b4403a1df190b9abb2dbe071ce07a546179b, which n64brew links as the reference. No
 //! other part of that repository was read, and the transform uses no tables.
-//! docs/CLEAN-ROOM.md.
+//! docs/SOURCES.md.
 
 /// The 6105's response to `challenge`.
 pub fn respond(challenge: &[u8; 15]) -> [u8; 15] {

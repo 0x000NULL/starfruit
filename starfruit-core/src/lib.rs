@@ -1,4 +1,4 @@
-//! Starfruit's Nintendo 64 core (n64brew, the NEC VR4300 manual; see docs/CLEAN-ROOM.md).
+//! Starfruit's Nintendo 64 core (n64brew, the NEC VR4300 manual; see docs/SOURCES.md).
 //!
 //! `N64::new` boots a cartridge through the boot HLE (no PIF ROM); `run_frame` runs to the
 //! VI's next field and `frame` returns the picture the VI is scanning out.

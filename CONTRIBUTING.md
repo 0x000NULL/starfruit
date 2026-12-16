@@ -5,11 +5,11 @@ share its layout. Fig (PlayStation) was the template for the workspace, the test
 docs, releases, the FFI and the desktop frontend, and its R3000A interpreter was the starting
 point of the VR4300. Kumquat (PSP) started at the same time from its own copy of Fig's CPU, and
 the two share no code. `docs/COMPAT.md` lists every test ROM and title with its result, and
-`docs/CLEAN-ROOM.md` records the sources, crates and exposures.
+`docs/SOURCES.md` records the sources, crates and exposures.
 
 ## Ground rules
 
-- Starfruit is clean-room. It's written from n64brew.dev, the NEC VR4300 and MIPS R4000 manuals,
+- Starfruit is written from n64brew.dev, the NEC VR4300 and MIPS R4000 manuals,
   public RSP/RDP command documentation, libdragon and its docs (Unlicense), test-ROM sources
   (licence checked and recorded first) and Fig's code. These are off-limits (no source, no diffs,
   no reading their code): mupen64plus and its plugins (GLideN64, Rice, rsp-hle, rsp-cxd4),
@@ -17,15 +17,15 @@ the two share no code. `docs/COMPAT.md` lists every test ROM and title with its 
   parts, Dolphin's N64 Virtual Console, n64js, any other N64 emulator, leaked SDK material
   (libultra or microcode source), disassemblies of the PIF ROM or of Nintendo's IPL3, and wiki
   pages derived from any of them. I can't accept a contribution that's derived from one of them.
-  Every source, crate (with its licence) and exposure goes in `docs/CLEAN-ROOM.md`.
+  Every source, crate (with its licence) and exposure goes in `docs/SOURCES.md`.
 - The CPU started from a copy of Fig's R3000A (fig `fig-core/src/cpu/`: mod.rs, cop0.rs,
   icache.rs, disasm.rs), grown into the VR4300. A cut-down copy became the RSP scalar unit. The
-  copy is recorded in `docs/CLEAN-ROOM.md`.
+  copy is recorded in `docs/SOURCES.md`.
 - Cartridge images only, and no PIF ROM. The formats are `.z64`, `.n64` and `.v64` (also inside a
   `.zip`), with the byte order detected from the header and normalized to big-endian. The boot is
   high-level: the PIF/IPL1/IPL2 end state, the CIC seed and the IPL3 copy, then the cartridge's
   own IPL3. The CIC variant comes from the IPL3 checksum. Constants come from n64brew, each with a
-  CLEAN-ROOM note.
+  SOURCES note.
 - Save types come from Starfruit's own game database, keyed by the header's game code (4K/16K
   EEPROM, 32K SRAM, 128K FlashRAM, Controller Pak). It holds only verified rows, and a cartridge
   that isn't in it is probed on its first save access. Non-obvious rows get a COMPAT note.

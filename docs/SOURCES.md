@@ -1,4 +1,4 @@
-# Clean-room record
+# Sources
 
 Starfruit is written from documentation and test-ROM sources only. It never copies emulator
 source and never uses a PIF boot ROM: the boot is high-level emulated, and then the cartridge's
