@@ -25,5 +25,14 @@ largest cache at startup. That's the V-Cache CCD on X3D parts. Its threads share
 split across caches, games like GoldenEye lose a quarter of their speed. The choice is printed at startup and in
 `starfruit --version`. If you'd rather leave the threads to the scheduler, set `STARFRUIT_PIN=0`.
 
+## How it's built
+
+Most of this code is written by an AI coding agent. I set the rules it works under and the
+documents it can use. I write some of the code myself and review the rest. I test the builds by
+hand and decide what ships. `docs/SOURCES.md` lists what it's written from, and
+`docs/COMPAT.md` lists what was tested.
+
+## Licence
+
 MIT licensed (see `LICENSE`). The Fruit Basket and Starfruit names, marks and icons are not
 covered by the MIT License. See `NOTICE`.

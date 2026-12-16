@@ -4,6 +4,10 @@ Starfruit is written from documentation and test-ROM sources only. It never copi
 source and never uses a PIF boot ROM: the boot is high-level emulated, and then the cartridge's
 own IPL3 runs. No frontend or test ever asks the player for a PIF ROM.
 
+Most of the code is written by an AI coding agent. The lists below are the rules it worked
+under: what it could open and what it could not. They cover what was read while the code was
+written. What a model saw in training can't be checked the same way.
+
 This file records every source Starfruit uses, every third-party crate and its licence, and every
 known exposure.
 
